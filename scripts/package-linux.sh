@@ -77,6 +77,8 @@ install -D -m 755 "$BINARY" "$OUT_DIR/$RAW_NAME"
 
 # --- .deb -------------------------------------------------------------------
 DEB_ROOT=$(mktemp -d)
+# The package root's mode becomes "./" in data.tar; keep it world-readable.
+chmod 755 "$DEB_ROOT"
 trap 'rm -rf "$DEB_ROOT" "${APPDIR:-}" "$ICON_WORK" "${TOOLS:-}"' EXIT
 
 install -D -m 755 "$BINARY" "$DEB_ROOT/usr/bin/gog-conjure"
@@ -123,6 +125,8 @@ chmod +x "$LINUXDEPLOY" "$PLUGIN_GTK"
 export PATH="$TOOLS:$PATH"
 
 APPDIR=$(mktemp -d)
+# mktemp -d is 0700; appimagetool refuses an AppDir other users cannot read.
+chmod 755 "$APPDIR"
 install -D -m 755 "$BINARY" "$APPDIR/usr/bin/gog-conjure"
 install -D -m 644 "$DESKTOP_SRC" "$APPDIR/usr/share/applications/gog-conjure.desktop"
 install -D -m 644 "$ICON_512" "$APPDIR/usr/share/icons/hicolor/512x512/apps/gog-conjure.png"
