@@ -104,7 +104,6 @@ const CHECK_HOVER: Color32 = Color32::from_rgb(44, 50, 70);
 const CHECK_ACTIVE: Color32 = Color32::from_rgb(54, 60, 74);
 
 pub const BRAND: &str = "gog-conjure";
-pub const TAGLINE: &str = "Summon your GOG library to disk.";
 
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logotype.png");
 /// Pixel size of [`LOGO_PNG`]. Height is chosen by the caller; width follows this ratio.
@@ -112,12 +111,10 @@ const LOGO_ASPECT: f32 = 2172.0 / 724.0;
 
 /// Top-bar wordmark. Matches the nav button height so the chrome row does not grow.
 pub const LOGO_CHROME_H: f32 = BTN_HEIGHT;
-/// Login card wordmark. Width stays inside the 380px card after its inner margin.
-pub const LOGO_HERO_H: f32 = 104.0;
 
 /// Draw the wordmark at `height` points, keeping the file's aspect ratio.
 /// Shrinks to the available width instead of stretching.
-pub fn brand_logo(ui: &mut egui::Ui, height: f32) {
+pub fn brand_logo(ui: &mut egui::Ui, height: f32) -> egui::Response {
     let mut height = height.max(1.0);
     let mut width = height * LOGO_ASPECT;
     let max_w = ui.available_width();
@@ -129,8 +126,11 @@ pub fn brand_logo(ui: &mut egui::Ui, height: f32) {
     ui.add(
         egui::Image::from_texture(&tex)
             .fit_to_exact_size(egui::vec2(width, height))
-            .alt_text(BRAND),
-    );
+            .alt_text(BRAND)
+            .sense(egui::Sense::click()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text("About")
 }
 
 /// Decode the wordmark with the `image` crate. egui has no bytes loader installed,

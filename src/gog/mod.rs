@@ -81,11 +81,17 @@ impl GogClient {
             let resp = self.bearer_get(&url).await?;
             let body: FilteredProducts = resp.json().await?;
             let total_pages = body.total_pages.max(1);
-            games.extend(body.products.into_iter().map(|p| LibraryGame {
-                id: p.id,
-                title: p.title,
-                image: p.image,
-                slug: p.slug,
+            games.extend(body.products.into_iter().map(|p| {
+                let year = p.release_date.as_ref().and_then(year_from_release);
+                LibraryGame {
+                    id: p.id,
+                    title: p.title,
+                    image: p.image,
+                    slug: p.slug,
+                    category: p.category.filter(|s| !s.trim().is_empty()),
+                    year,
+                    ..LibraryGame::default()
+                }
             }));
             if page >= total_pages {
                 break;
@@ -95,6 +101,13 @@ impl GogClient {
 
         games.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
         Ok(games)
+    }
+
+    /// Developer, publisher, year, and genres from GOG's games database.
+    pub async fn folder_meta(&self, id: u64) -> Result<FolderMeta> {
+        let url = format!("https://gamesdb.gog.com/platforms/gog/external_releases/{id}");
+        let value = self.get_json_public(&url).await?;
+        Ok(folder_meta_from_gamesdb(&value))
     }
 
     pub async fn game_details(&self, id: u64) -> Result<GameDetails> {

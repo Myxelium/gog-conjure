@@ -16,13 +16,16 @@ use crate::disc::{
     DiscBurnStatus, DiscBurner, DiscLayout, DiscMedia, DownloadReadiness, OpticalDrive,
     PackageManager, SplitPolicy,
 };
-use crate::download::{game_folder, DownloadQueue, JobStatus, QueueEvent, QueueItem};
-use crate::gog::{DownloadFile, FileKind, GameDetails, GogClient, LibraryGame};
+use crate::download::{
+    folder_label, folder_path_display, game_folder, DownloadQueue, FolderFields, JobStatus,
+    QueueEvent, QueueItem,
+};
+use crate::gog::{DownloadFile, FileKind, FolderMeta, GameDetails, GogClient, LibraryGame};
 use crate::images::{cover_url_candidates, direct_image_url, CoverSize, ImageCache};
 use crate::theme;
 use crate::ui::{
-    collect_filter_options, filter_details_files, BurnPanel, DownloadWhen, GameDetailPanel,
-    LibraryPanel, LibraryPlanState, PlanModal, QueuePanel,
+    collect_filter_options, filter_details_files, show_settings, BurnPanel, DownloadWhen,
+    GameDetailPanel, LibraryPanel, LibraryPlanState, PlanModal, QueuePanel,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +67,10 @@ enum AsyncMsg {
         details: Vec<GameDetails>,
         errors: Vec<String>,
     },
+    FolderMeta {
+        id: u64,
+        meta: FolderMeta,
+    },
     XorrisoInstall(Result<String, String>),
 }
 
@@ -91,6 +98,10 @@ pub struct ConjureApp {
     batch_queueing: bool,
     status: String,
     logging_in: bool,
+    /// Pasted refresh token or token JSON on the login screen.
+    token_draft: String,
+    about_open: bool,
+    settings_open: bool,
     login_rx: Option<mpsc::Receiver<LoginOutcome>>,
     async_rx: tokio_mpsc::UnboundedReceiver<AsyncMsg>,
     async_tx: tokio_mpsc::UnboundedSender<AsyncMsg>,
@@ -171,6 +182,9 @@ impl ConjureApp {
             batch_queueing: false,
             status: String::new(),
             logging_in: false,
+            token_draft: String::new(),
+            about_open: false,
+            settings_open: false,
             login_rx: None,
             async_rx,
             async_tx,
@@ -468,6 +482,76 @@ impl ConjureApp {
         });
     }
 
+    fn folder_template(&self) -> &str {
+        let template = self.config.folder_template.trim();
+        if template.is_empty() {
+            "{title}"
+        } else {
+            template
+        }
+    }
+
+    fn folder_name_for(&self, game_id: u64, title: &str) -> String {
+        let fields = match self.library.iter().find(|game| game.id == game_id) {
+            Some(game) => FolderFields::from_game(game, title),
+            None => FolderFields {
+                id: game_id,
+                title,
+                slug: None,
+                year: None,
+                studio: None,
+                developers: None,
+                publisher: None,
+                publishers: None,
+                genre: None,
+                category: None,
+            },
+        };
+        folder_label(self.folder_template(), &fields)
+    }
+
+    fn folder_preview(&self) -> String {
+        let Some(game) = self
+            .selected_game
+            .and_then(|id| self.library.iter().find(|game| game.id == id))
+            .or_else(|| self.library.first())
+        else {
+            return "loads with your library".into();
+        };
+        let label = self.folder_name_for(game.id, &game.title);
+        let safe = folder_path_display(&label);
+        if safe.is_empty() { label } else { safe }
+    }
+
+    fn enrich_folder_meta(&self) {
+        let ids: Vec<u64> = self.library.iter().map(|game| game.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.async_tx.clone();
+        self.runtime.spawn(async move {
+            use futures_util::stream::{FuturesUnordered, StreamExt};
+            async fn one(client: GogClient, id: u64) -> (u64, Option<FolderMeta>) {
+                (id, client.folder_meta(id).await.ok())
+            }
+            let mut pending = ids.into_iter();
+            let mut in_flight = FuturesUnordered::new();
+            for _ in 0..6 {
+                let Some(id) = pending.next() else { break };
+                in_flight.push(one(client.clone(), id));
+            }
+            while let Some((id, meta)) = in_flight.next().await {
+                if let Some(meta) = meta {
+                    let _ = tx.send(AsyncMsg::FolderMeta { id, meta });
+                }
+                if let Some(id) = pending.next() {
+                    in_flight.push(one(client.clone(), id));
+                }
+            }
+        });
+    }
+
     fn start_login(&mut self) {
         self.logging_in = true;
         self.status = "Opening GOG login…".into();
@@ -475,6 +559,69 @@ impl ConjureApp {
         let (tx, rx) = mpsc::channel();
         self.login_rx = Some(rx);
         auth::begin_login(tx);
+    }
+
+    fn login_with_token(&mut self, raw: String) {
+        let parsed = match auth::parse_manual_token(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.status = format!("Login failed: {err}");
+                return;
+            }
+        };
+        match parsed {
+            auth::ManualToken::Set(tokens) => match self.auth.set_tokens(tokens) {
+                Ok(()) => {
+                    self.logging_in = false;
+                    self.token_draft.clear();
+                    self.status = "Logged in.".into();
+                    self.refresh_library();
+                }
+                Err(err) => {
+                    self.logging_in = false;
+                    self.status = format!("Login failed: {err}");
+                }
+            },
+            auth::ManualToken::Refresh(refresh) => {
+                self.logging_in = true;
+                self.status = "Checking token…".into();
+                let client = self.client.clone();
+                let auth = self.auth.clone();
+                let tx = self.async_tx.clone();
+                self.runtime.spawn(async move {
+                    let result = async {
+                        let tokens = auth::refresh_token(client.http(), &refresh).await?;
+                        auth.set_tokens(tokens)?;
+                        Ok::<(), anyhow::Error>(())
+                    }
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AsyncMsg::LoginDone(result));
+                });
+            }
+        }
+    }
+
+    fn show_about(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        egui::Window::new("About")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut self.about_open)
+            .show(ctx, |ui| {
+                ui.label(theme::header(theme::BRAND));
+                ui.label(theme::meta(format!(
+                    "Version {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+                ui.label("Created by Myxelium");
+                ui.add_space(6.0);
+                ui.hyperlink("https://github.com/Myxelium");
+                ui.hyperlink("https://git.azaaxin.com/myxelium");
+            });
     }
 
     fn exchange_code(&mut self, code: String) {
@@ -522,10 +669,12 @@ impl ConjureApp {
             return;
         };
 
+        let folder_name = self.folder_name_for(game_id, &title);
         self.queue.enqueue(
             self.client.clone(),
             game_id,
             title,
+            folder_name,
             files,
             root,
             self.runtime.handle(),
@@ -566,7 +715,7 @@ impl ConjureApp {
         let Some(root) = self.config.download_root.clone() else {
             return;
         };
-        let folder = game_folder(&root, &title);
+        let folder = game_folder(&root, &self.folder_name_for(game_id, &title));
         let planned = planned_files_from_download_files(&files);
         let planned_size: u64 = planned.iter().map(|f| f.size_bytes).sum();
         let disk_size = if folder.is_dir() {
@@ -730,11 +879,17 @@ impl ConjureApp {
             return;
         };
 
-        let jobs: Vec<(u64, String)> = self
+        let jobs: Vec<(u64, String, String)> = self
             .library
             .iter()
             .filter(|g| self.checked_games.contains(&g.id))
-            .map(|g| (g.id, g.title.clone()))
+            .map(|g| {
+                (
+                    g.id,
+                    g.title.clone(),
+                    self.folder_name_for(g.id, &g.title),
+                )
+            })
             .collect();
 
         if jobs.is_empty() {
@@ -755,7 +910,7 @@ impl ConjureApp {
             let mut errors = Vec::new();
             let mut burn_files: Vec<(u64, String, Vec<DownloadFile>)> = Vec::new();
 
-            for (game_id, title) in jobs {
+            for (game_id, title, folder_name) in jobs {
                 match client.game_details(game_id).await {
                     Ok(details) => {
                         let files = details.download_files();
@@ -767,7 +922,15 @@ impl ConjureApp {
                         if add_to_burn {
                             burn_files.push((game_id, title.clone(), files.clone()));
                         }
-                        queue.enqueue(client.clone(), game_id, title, files, root.clone(), &handle);
+                        queue.enqueue(
+                            client.clone(),
+                            game_id,
+                            title,
+                            folder_name,
+                            files,
+                            root.clone(),
+                            &handle,
+                        );
                         ok += 1;
                     }
                     Err(err) => {
@@ -862,7 +1025,10 @@ impl ConjureApp {
             entries.push(BurnListEntry {
                 game_id: details.id,
                 title: details.title.clone(),
-                folder: game_folder(&root, &details.title),
+                folder: game_folder(
+                    &root,
+                    &self.folder_name_for(details.id, &details.title),
+                ),
                 size_bytes: size,
                 readiness: DownloadReadiness::Pending,
                 split_override: None,
@@ -940,10 +1106,12 @@ impl ConjureApp {
                 let Some(root) = self.config.download_root.clone() else {
                     break;
                 };
+                let folder_name = self.folder_name_for(details.id, &details.title);
                 self.queue.enqueue(
                     self.client.clone(),
                     details.id,
                     details.title.clone(),
+                    folder_name,
                     files,
                     root,
                     self.runtime.handle(),
@@ -1108,7 +1276,7 @@ impl ConjureApp {
             return;
         };
 
-        let mut jobs: Vec<(u64, String, Vec<String>)> = Vec::new();
+        let mut jobs: Vec<(u64, String, String, Vec<String>)> = Vec::new();
         let mut seen = HashSet::new();
         for unit in &disc.units {
             let entry = self.burn_list.iter().find(|e| e.game_id == unit.game_id);
@@ -1133,7 +1301,13 @@ impl ConjureApp {
                 .iter()
                 .map(|f| f.relative_name.clone())
                 .collect();
-            jobs.push((entry.game_id, entry.title.clone(), planned_names));
+            let folder_name = self.folder_name_for(entry.game_id, &entry.title);
+            jobs.push((
+                entry.game_id,
+                entry.title.clone(),
+                folder_name,
+                planned_names,
+            ));
         }
 
         if jobs.is_empty() {
@@ -1166,7 +1340,7 @@ impl ConjureApp {
             let mut failed = 0usize;
             let mut errors = Vec::new();
 
-            for (game_id, title, planned_names) in jobs {
+            for (game_id, title, folder_name, planned_names) in jobs {
                 match client.game_details(game_id).await {
                     Ok(details) => {
                         let mut files = details.download_files();
@@ -1188,7 +1362,15 @@ impl ConjureApp {
                             errors.push(format!("{title}: no matching files to download"));
                             continue;
                         }
-                        queue.enqueue(client.clone(), game_id, title, files, root.clone(), &handle);
+                        queue.enqueue(
+                            client.clone(),
+                            game_id,
+                            title,
+                            folder_name,
+                            files,
+                            root.clone(),
+                            &handle,
+                        );
                         ok += 1;
                     }
                     Err(err) => {
@@ -1370,7 +1552,11 @@ impl ConjureApp {
         }
 
         let options = disc.options.clone();
-        if let Err(err) = self.burner.build_burn_command(&disc, &options, &folders) {
+        let burn_disc = self.disc_with_root_paths(&disc, &folders);
+        if let Err(err) = self
+            .burner
+            .build_burn_command(&burn_disc, &options, &folders)
+        {
             self.status = format!("Cannot start burn: {err}");
             return;
         }
@@ -1402,7 +1588,33 @@ impl ConjureApp {
         };
 
         self.burner
-            .start_burn_job(&disc, &options, &folders, tx, cancel);
+            .start_burn_job(&burn_disc, &options, &folders, tx, cancel);
+    }
+
+    /// Disc paths keep every folder between the download root and the game.
+    fn disc_with_root_paths(
+        &self,
+        disc: &crate::disc::DiscLayout,
+        folders: &[(u64, PathBuf)],
+    ) -> crate::disc::DiscLayout {
+        let Some(root) = self.config.download_root.clone() else {
+            return disc.clone();
+        };
+        let mut burn_disc = disc.clone();
+        for unit in &mut burn_disc.units {
+            let Some((_, folder)) = folders.iter().find(|(id, _)| *id == unit.game_id) else {
+                continue;
+            };
+            let Ok(rel) = folder.strip_prefix(&root) else {
+                continue;
+            };
+            let text = rel.to_string_lossy().replace('\\', "/");
+            let display = folder_path_display(&text);
+            if !display.is_empty() {
+                unit.game_title = display;
+            }
+        }
+        burn_disc
     }
 
     fn upload_ready_covers(&mut self, ctx: &egui::Context) {
@@ -1426,6 +1638,29 @@ impl ConjureApp {
                     self.loading_library = false;
                     self.status = format!("Loaded {} games.", self.library.len());
                     self.refresh_available_downloads();
+                    self.enrich_folder_meta();
+                }
+                AsyncMsg::FolderMeta { id, meta } => {
+                    if let Some(game) = self.library.iter_mut().find(|game| game.id == id) {
+                        if game.developer.is_none() {
+                            game.developer = meta.developer;
+                        }
+                        if game.developers.is_none() {
+                            game.developers = meta.developers;
+                        }
+                        if game.publisher.is_none() {
+                            game.publisher = meta.publisher;
+                        }
+                        if game.publishers.is_none() {
+                            game.publishers = meta.publishers;
+                        }
+                        if game.year.is_none() {
+                            game.year = meta.year;
+                        }
+                        if game.genres.is_none() {
+                            game.genres = meta.genres;
+                        }
+                    }
                 }
                 AsyncMsg::Library(Err(err)) => {
                     self.loading_library = false;
@@ -1462,6 +1697,7 @@ impl ConjureApp {
                 }
                 AsyncMsg::LoginDone(Ok(())) => {
                     self.logging_in = false;
+                    self.token_draft.clear();
                     self.status = "Logged in.".into();
                     self.refresh_library();
                 }
@@ -1679,7 +1915,7 @@ impl ConjureApp {
     }
 }
 
-fn show_tab(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) {
+fn show_tab(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) -> bool {
     let selected = *current == tab;
     let id = theme::hover_id(ui, label);
     let hovered = theme::was_hovered(ui, id);
@@ -1688,6 +1924,7 @@ fn show_tab(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) {
     if response.clicked() {
         *current = tab;
     }
+    response.clicked()
 }
 
 /// Leftover width in the top bar, after the title and nav tabs, before the folder
@@ -1701,6 +1938,7 @@ struct ChromeClicks {
     refresh: bool,
     login: bool,
     pick_folder: bool,
+    settings: bool,
 }
 
 fn chrome_button_width(ui: &egui::Ui, text: &str) -> f32 {
@@ -1714,10 +1952,16 @@ fn chrome_button_width(ui: &egui::Ui, text: &str) -> f32 {
 fn chrome_actions_min_width(ui: &egui::Ui, logged_in: bool) -> f32 {
     let gap = ui.spacing().item_spacing.x;
     let folder = chrome_button_width(ui, "📁");
+    let cog = chrome_button_width(ui, "⚙");
     if logged_in {
-        chrome_button_width(ui, "Log out") + gap + chrome_button_width(ui, "Refresh") + gap + folder
+        cog + gap
+            + chrome_button_width(ui, "Log out")
+            + gap
+            + chrome_button_width(ui, "Refresh")
+            + gap
+            + folder
     } else {
-        chrome_button_width(ui, "Login with GOG") + gap + folder
+        cog + gap + chrome_button_width(ui, "Login with GOG") + gap + folder
     }
 }
 
@@ -1726,6 +1970,9 @@ fn place_chrome_actions(ui: &mut egui::Ui, logged_in: bool, path: &str) -> Chrom
     let clip = ui.available_rect_before_wrap();
     ui.set_clip_rect(clip);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.button("⚙").on_hover_text("Settings").clicked() {
+            clicks.settings = true;
+        }
         if logged_in {
             if ui.button("Log out").clicked() {
                 clicks.logout = true;
@@ -1857,6 +2104,7 @@ impl eframe::App for ConjureApp {
         // Snapshot the tab so the sidebar and the page drawn this frame agree.
         // Clicks in the top chrome apply on the next frame.
         let frame_tab = self.tab;
+        let mut open_about = false;
         let mut image_requests = Vec::new();
         let mut visible_ids = Vec::new();
         let mut download_selected = false;
@@ -1865,7 +2113,7 @@ impl eframe::App for ConjureApp {
         let mut clear_checks = false;
 
         let checked_before = self.checked_games.clone();
-        if self.auth.is_logged_in() && frame_tab == Tab::Library {
+        if self.auth.is_logged_in() && frame_tab == Tab::Library && !self.settings_open {
             egui::SidePanel::left("library_sidebar")
                 .resizable(true)
                 .default_width(440.0)
@@ -1920,12 +2168,15 @@ impl eframe::App for ConjureApp {
                 let logged_in = self.auth.is_logged_in();
                 let mut placed = false;
                 let mut clicks = ChromeClicks::default();
+                let mut leave_settings = false;
                 ui.horizontal(|ui| {
-                    theme::brand_logo(ui, theme::LOGO_CHROME_H);
+                    if theme::brand_logo(ui, theme::LOGO_CHROME_H).clicked() {
+                        open_about = true;
+                    }
                     ui.separator();
-                    show_tab(ui, &mut self.tab, Tab::Library, "Library");
-                    show_tab(ui, &mut self.tab, Tab::Queue, "Queue");
-                    show_tab(ui, &mut self.tab, Tab::Burn, "Burn");
+                    leave_settings |= show_tab(ui, &mut self.tab, Tab::Library, "Library");
+                    leave_settings |= show_tab(ui, &mut self.tab, Tab::Queue, "Queue");
+                    leave_settings |= show_tab(ui, &mut self.tab, Tab::Burn, "Burn");
 
                     if chrome_actions_min_width(ui, logged_in) <= ui.available_width() {
                         clicks = place_chrome_actions(ui, logged_in, &path_label);
@@ -1953,22 +2204,51 @@ impl eframe::App for ConjureApp {
                 if clicks.pick_folder {
                     self.pick_download_root();
                 }
+                leave_settings = leave_settings
+                    || clicks.logout
+                    || clicks.refresh
+                    || clicks.login
+                    || clicks.pick_folder;
+                if clicks.settings && !leave_settings {
+                    self.settings_open = !self.settings_open;
+                }
+                if leave_settings {
+                    self.settings_open = false;
+                }
+                if open_about {
+                    self.about_open = true;
+                }
                 if !self.status.is_empty() {
                     ui.label(theme::meta(&self.status));
                 }
             });
 
+        if self.settings_open {
+            egui::CentralPanel::default()
+                .frame(theme::content_frame())
+                .show(ctx, |ui| {
+                    let preview = self.folder_preview();
+                    if show_settings(ui, &mut self.config.folder_template, &preview) {
+                        let _ = self.config.save();
+                    }
+                });
+            self.show_about(ctx);
+            self.autosave_burn_project();
+            return;
+        }
+
         if !self.auth.is_logged_in() {
+            let mut start_browser = false;
+            let mut submit_token = false;
             egui::CentralPanel::default()
                 .frame(theme::content_frame())
                 .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(48.0);
                     theme::glass_card(false, false).show(ui, |ui| {
-                        ui.set_min_width(380.0);
+                        ui.set_min_width(420.0);
                         ui.vertical_centered(|ui| {
-                            theme::brand_logo(ui, theme::LOGO_HERO_H);
-                            ui.label(theme::meta(theme::TAGLINE));
+                            ui.label(theme::header("Login to GOG").size(28.0));
                             ui.add_space(8.0);
                             let login_enabled = !self.logging_in;
                             let label = if self.logging_in {
@@ -1984,13 +2264,45 @@ impl eframe::App for ConjureApp {
                             );
                             theme::store_hover_rect(ui, id, response.rect);
                             if response.clicked() {
-                                self.start_login();
+                                start_browser = true;
                             }
+
+                            ui.add_space(10.0);
+                            ui.label(theme::meta("or paste a token"));
+                            ui.add_enabled(
+                                login_enabled,
+                                egui::TextEdit::singleline(&mut self.token_draft)
+                                    .hint_text("Refresh token or token JSON")
+                                    .desired_width(320.0)
+                                    .margin(egui::Margin::symmetric(12, 8)),
+                            );
+                            if ui
+                                .add_enabled(
+                                    login_enabled && !self.token_draft.trim().is_empty(),
+                                    egui::Button::new("Use token"),
+                                )
+                                .clicked()
+                            {
+                                submit_token = true;
+                            }
+
+                            ui.add_space(8.0);
+                            ui.vertical_centered(|ui| {
+                                ui.set_max_width(320.0);
+                                egui::CollapsingHeader::new("How to get a token")
+                                    .id_salt("token_help")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.label(theme::meta(
+                                            "Copy the response from https://api.gog.com/user/accessToken.json and paste it. Visiting that address on its own will not show the token.",
+                                        ));
+                                    });
+                            });
 
                             if self.logging_in {
                                 ui.add_space(8.0);
                                 ui.spinner();
-                                ui.label("Sign in inside the GOG login window.");
+                                ui.label("Sign in inside the GOG login window, or wait for the token check.");
                                 ui.label(theme::meta(
                                     "When authorization finishes, this app continues automatically.",
                                 ));
@@ -1999,6 +2311,17 @@ impl eframe::App for ConjureApp {
                     });
                 });
             });
+            if open_about {
+                self.about_open = true;
+            }
+            if start_browser {
+                self.start_login();
+            }
+            if submit_token {
+                let token = self.token_draft.clone();
+                self.login_with_token(token);
+            }
+            self.show_about(ctx);
             self.autosave_burn_project();
             return;
         }
@@ -2184,6 +2507,7 @@ impl eframe::App for ConjureApp {
                 self.confirm_library_plan();
             }
         }
+        self.show_about(ctx);
         self.autosave_burn_project();
     }
 }

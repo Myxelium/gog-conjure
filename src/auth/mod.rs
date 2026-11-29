@@ -83,6 +83,11 @@ impl AuthState {
         if !current.is_expired() {
             return Ok(current.access_token);
         }
+        if current.refresh_token.is_empty() {
+            return Err(anyhow!(
+                "access token expired and no refresh token was saved"
+            ));
+        }
         let refreshed = refresh_token(client, &current.refresh_token).await?;
         self.set_tokens(refreshed.clone())?;
         Ok(refreshed.access_token)
@@ -188,6 +193,80 @@ pub fn extract_code(input: &str) -> Result<String> {
     Err(anyhow!("could not find OAuth code in callback"))
 }
 
+/// A token pasted on the login screen: either a refresh token, or a JSON token response.
+pub enum ManualToken {
+    Refresh(String),
+    Set(TokenSet),
+}
+
+pub fn parse_manual_token(raw: &str) -> Result<ManualToken> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("enter a token"));
+    }
+    if trimmed.starts_with('{') {
+        let value: serde_json::Value =
+            serde_json::from_str(trimmed).context("could not read token JSON")?;
+        let access = json_str(&value, &["accessToken", "access_token"]);
+        let refresh = json_str(&value, &["refreshToken", "refresh_token"]);
+        if access.is_empty() && refresh.is_empty() {
+            return Err(anyhow!(
+                "JSON needs accessToken, access_token, or refresh_token"
+            ));
+        }
+        if access.is_empty() {
+            return Ok(ManualToken::Refresh(refresh));
+        }
+        let user_id = json_str_opt(&value, &["accessTokenUserId", "user_id"]);
+        return Ok(ManualToken::Set(TokenSet {
+            access_token: access,
+            refresh_token: refresh,
+            expires_at: expiry_from_json(&value),
+            user_id,
+        }));
+    }
+    if trimmed.len() < 16 {
+        return Err(anyhow!("token is too short"));
+    }
+    Ok(ManualToken::Refresh(trimmed.to_string()))
+}
+
+fn json_str(value: &serde_json::Value, keys: &[&str]) -> String {
+    json_str_opt(value, keys).unwrap_or_default()
+}
+
+fn json_str_opt(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// `accessTokenExpiration` is a unix timestamp. `expires_in` is seconds from now.
+fn expiry_from_json(value: &serde_json::Value) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(abs) = value
+        .get("accessTokenExpiration")
+        .or_else(|| value.get("expires_at"))
+        .and_then(|v| v.as_u64())
+    {
+        if abs > 1_000_000_000 {
+            return abs.saturating_sub(30);
+        }
+    }
+    let expires_in = value
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600);
+    now + expires_in.saturating_sub(30)
+}
+
 pub fn is_plausible_oauth_code(code: &str) -> bool {
     let code = code.trim();
     // GOG codes are long opaque tokens; reject junk like "about:blank".
@@ -229,5 +308,41 @@ mod tests {
     fn accepts_raw_helper_code() {
         let code = "oF8OSgZVMFb7a8Y3Dolrz4YPqDUnG7TC";
         assert_eq!(extract_code(code).unwrap(), code);
+    }
+
+    #[test]
+    fn parses_refresh_token_and_token_json() {
+        use super::{parse_manual_token, ManualToken};
+        match parse_manual_token("refresh-token-value-ok").unwrap() {
+            ManualToken::Refresh(token) => assert_eq!(token, "refresh-token-value-ok"),
+            ManualToken::Set(_) => panic!("expected a refresh token"),
+        }
+        match parse_manual_token(
+            r#"{"access_token":"access-value","refresh_token":"refresh-value","expires_in":120,"user_id":"9"}"#,
+        )
+        .unwrap()
+        {
+            ManualToken::Set(set) => {
+                assert_eq!(set.access_token, "access-value");
+                assert_eq!(set.refresh_token, "refresh-value");
+                assert_eq!(set.user_id.as_deref(), Some("9"));
+            }
+            ManualToken::Refresh(_) => panic!("expected a token set"),
+        }
+        match parse_manual_token(
+            r#"{"accessToken":"browser-access","accessTokenExpiration":1795924974,"accessTokenClientId":"46755278331571209","accessTokenUserId":"55358551654578124"}"#,
+        )
+        .unwrap()
+        {
+            ManualToken::Set(set) => {
+                assert_eq!(set.access_token, "browser-access");
+                assert!(set.refresh_token.is_empty());
+                assert_eq!(set.expires_at, 1795924974 - 30);
+                assert_eq!(set.user_id.as_deref(), Some("55358551654578124"));
+            }
+            ManualToken::Refresh(_) => panic!("expected the website access token"),
+        }
+        assert!(parse_manual_token("short").is_err());
+        assert!(parse_manual_token("  ").is_err());
     }
 }

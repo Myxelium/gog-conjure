@@ -65,7 +65,7 @@ pub fn stage_disc_layout(
         }
 
         if unit.part_count == 1 && unit.files.is_empty() {
-            let dest = root.join(sanitize_filename::sanitize(&unit.game_title));
+            let dest = root.join(crate::download::relative_folder(&unit.game_title));
             link_or_copy_tree(folder, &dest)?;
             continue;
         }
@@ -73,7 +73,7 @@ pub fn stage_disc_layout(
         if unit.part_count == 1 {
             let key = unit.game_id;
             if mapped_folders.insert(key) {
-                let dest = root.join(sanitize_filename::sanitize(&unit.game_title));
+                let dest = root.join(crate::download::relative_folder(&unit.game_title));
                 link_or_copy_tree(folder, &dest)?;
             }
             continue;

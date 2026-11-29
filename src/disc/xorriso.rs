@@ -400,7 +400,7 @@ pub fn build_argv(
         }
 
         if unit.part_count == 1 && unit.files.is_empty() {
-            let iso = format!("/{}", sanitize_filename::sanitize(&unit.game_title));
+            let iso = format!("/{}", super::pack::iso_dir_for(&unit.game_title));
             args.push("-map".into());
             args.push(folder.display().to_string());
             args.push(iso);
@@ -410,7 +410,7 @@ pub fn build_argv(
         if unit.part_count == 1 {
             let key = unit.game_id;
             if mapped_folders.insert(key) {
-                let iso = format!("/{}", sanitize_filename::sanitize(&unit.game_title));
+                let iso = format!("/{}", super::pack::iso_dir_for(&unit.game_title));
                 args.push("-map".into());
                 args.push(folder.display().to_string());
                 args.push(iso);

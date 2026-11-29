@@ -39,7 +39,9 @@ impl LibraryPanel {
         ui.add(
             TextEdit::singleline(filter)
                 .hint_text("Search owned games…")
-                .desired_width(f32::INFINITY),
+                .desired_width(f32::INFINITY)
+                // Padding sits inside the existing width; the field does not grow.
+                .margin(egui::Margin::symmetric(12, 8)),
         );
 
         let filter_lower = filter.to_lowercase();
@@ -285,7 +287,7 @@ mod tests {
                 id,
                 title: format!("Game {id}"),
                 image: Some(format!("img{id}")),
-                slug: None,
+                ..LibraryGame::default()
             })
             .collect();
         let mut requested = Vec::new();
@@ -329,7 +331,7 @@ mod tests {
             id: 7,
             title: "Opened".into(),
             image: None,
-            slug: None,
+            ..LibraryGame::default()
         }];
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 760.0));

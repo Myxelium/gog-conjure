@@ -326,7 +326,8 @@ fn show_available(
     ui.add(
         TextEdit::singleline(filter)
             .hint_text("Filter downloads…")
-            .desired_width(f32::INFINITY),
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(12, 8)),
     );
     ui.add_space(4.0);
 

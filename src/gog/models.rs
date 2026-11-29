@@ -13,6 +13,43 @@ pub struct LibraryGame {
     pub title: String,
     pub image: Option<String>,
     pub slug: Option<String>,
+    pub category: Option<String>,
+    pub year: Option<String>,
+    /// First developer. Used by `{studio}` and `{developer}`.
+    pub developer: Option<String>,
+    pub developers: Option<String>,
+    pub publisher: Option<String>,
+    pub publishers: Option<String>,
+    pub genres: Option<String>,
+}
+
+impl Default for LibraryGame {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            title: String::new(),
+            image: None,
+            slug: None,
+            category: None,
+            year: None,
+            developer: None,
+            developers: None,
+            publisher: None,
+            publishers: None,
+            genres: None,
+        }
+    }
+}
+
+/// Studio, publisher, year, and genres from gamesdb, filled in after the library list.
+#[derive(Debug, Clone, Default)]
+pub struct FolderMeta {
+    pub developer: Option<String>,
+    pub developers: Option<String>,
+    pub publisher: Option<String>,
+    pub publishers: Option<String>,
+    pub year: Option<String>,
+    pub genres: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +65,11 @@ pub struct Product {
     pub title: String,
     pub image: Option<String>,
     pub slug: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Unix seconds, an ISO date, or `{ "date": "..." }`.
+    #[serde(default, rename = "releaseDate")]
+    pub release_date: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -827,6 +869,70 @@ fn json_u64(value: Option<&Value>) -> Option<u64> {
         .or_else(|| value.as_str()?.parse().ok())
 }
 
+/// Year from a filtered-products `releaseDate` or an ISO timestamp.
+pub fn year_from_release(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => map
+            .get("date")
+            .and_then(year_from_release)
+            .or_else(|| map.get("timestamp").and_then(year_from_release)),
+        Value::Number(n) => {
+            let secs = n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))?;
+            if (1970..=2100).contains(&secs) {
+                return Some(secs.to_string());
+            }
+            chrono::DateTime::from_timestamp(secs, 0).map(|dt| dt.format("%Y").to_string())
+        }
+        Value::String(raw) => year_in_text(raw),
+        _ => None,
+    }
+}
+
+fn year_in_text(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 4 {
+        let year: i32 = digits.parse().ok()?;
+        if (1970..=2100).contains(&year) {
+            return Some(digits);
+        }
+    }
+    None
+}
+
+pub fn folder_meta_from_gamesdb(value: &Value) -> FolderMeta {
+    let game = value.get("game").unwrap_or(value);
+    let developers = names_from_list(game.get("developers"));
+    let publishers = names_from_list(game.get("publishers"));
+    let genres = names_from_list(game.get("genres"));
+    let year = game
+        .get("first_release_date")
+        .and_then(year_from_release)
+        .or_else(|| value.get("first_release_date").and_then(year_from_release));
+    FolderMeta {
+        developer: developers.as_ref().and_then(|list| list.split(", ").next().map(str::to_string)),
+        developers,
+        publisher: publishers.as_ref().and_then(|list| list.split(", ").next().map(str::to_string)),
+        publishers,
+        year,
+        genres,
+    }
+}
+
+fn names_from_list(value: Option<&Value>) -> Option<String> {
+    let list = value?.as_array()?;
+    let names: Vec<&str> = list
+        .iter()
+        .filter_map(|item| item.get("name").and_then(|v| v.as_str()).or_else(|| item.as_str()))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(", "))
+    }
+}
+
 pub fn parse_owned_ids(value: Value) -> Result<Vec<u64>> {
     value
         .get("owned")
@@ -1170,5 +1276,27 @@ mod tests {
         });
         assert_eq!(dlc_ids_pending(&value), vec![9, 10]);
         assert!(dlcs_from_product_json(&value, None).is_empty());
+    }
+
+    #[test]
+    fn gamesdb_meta_reads_studio_and_year() {
+        let value = json!({
+            "first_release_date": "2016-02-26T00:00:00+0000",
+            "game": {
+                "developers": [{"name": "ConcernedApe"}],
+                "publishers": [{"name": "Chucklefish Games"}, {"name": "ConcernedApe"}],
+                "genres": [{"name": "Simulation"}],
+                "first_release_date": "2016-02-26T00:00:00+0000"
+            }
+        });
+        let meta = folder_meta_from_gamesdb(&value);
+        assert_eq!(meta.developer.as_deref(), Some("ConcernedApe"));
+        assert_eq!(meta.publisher.as_deref(), Some("Chucklefish Games"));
+        assert_eq!(meta.year.as_deref(), Some("2016"));
+        assert_eq!(meta.genres.as_deref(), Some("Simulation"));
+        assert_eq!(
+            year_from_release(&json!(1456704000)).as_deref(),
+            Some("2016")
+        );
     }
 }

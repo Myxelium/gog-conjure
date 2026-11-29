@@ -633,46 +633,7 @@ pub fn list_available_downloads(
     }
 
     if root.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(root) {
-            for entry in rd.flatten() {
-                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let folder = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
-                let key = name.to_lowercase();
-                let size = folder_size(&folder);
-                if size == 0 {
-                    continue;
-                }
-                let (game_id, title) = title_to_id.get(&key).cloned().unwrap_or_else(|| {
-                    // Unmatched folder: stable synthetic id + folder name as title.
-                    (local_game_id(&name), name.clone())
-                });
-                // Ignore stale history entries that still used the old id-0 sentinel.
-                let game_id = if game_id == 0 {
-                    local_game_id(&name)
-                } else {
-                    game_id
-                };
-                let title = if is_local_game_id(game_id) {
-                    name.clone()
-                } else {
-                    title
-                };
-                by_folder.insert(
-                    key,
-                    AvailableDownload {
-                        game_id,
-                        title,
-                        folder,
-                        size_bytes: size,
-                        burned: burned.contains(&game_id),
-                        on_burn_list: burn_list_ids.contains(&game_id),
-                    },
-                );
-            }
-        }
+        collect_game_folders(root, root, &title_to_id, &burned, burn_list_ids, &mut by_folder);
     }
 
     // Remembered downloads whose folders still exist but weren't scanned (edge cases).
@@ -739,6 +700,97 @@ fn assign_volids(discs: &mut [DiscLayout]) {
     }
 }
 
+/// Walk every directory under `root`. A folder that contains files is a game,
+/// including one nested any number of levels down. Folders that only hold other
+/// folders are grouping directories and are not listed themselves. Children of a
+/// game folder (DLC, extras) stay inside that game.
+fn collect_game_folders(
+    root: &Path,
+    dir: &Path,
+    title_to_id: &BTreeMap<String, (u64, String)>,
+    burned: &std::collections::HashSet<u64>,
+    burn_list_ids: &std::collections::HashSet<u64>,
+    out: &mut BTreeMap<String, AvailableDownload>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let folder = entry.path();
+        if directory_has_game_files(&folder) {
+            remember_game_folder(root, &folder, title_to_id, burned, burn_list_ids, out);
+            continue;
+        }
+        collect_game_folders(root, &folder, title_to_id, burned, burn_list_ids, out);
+    }
+}
+
+fn directory_has_game_files(path: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        entry.file_type().map(|t| t.is_file()).unwrap_or(false) && !is_ignored_sidecar(&entry.file_name())
+    })
+}
+
+fn is_ignored_sidecar(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let lower = name.to_lowercase();
+    name.starts_with('.') || lower == "thumbs.db" || lower == "desktop.ini"
+}
+
+fn remember_game_folder(
+    root: &Path,
+    folder: &Path,
+    title_to_id: &BTreeMap<String, (u64, String)>,
+    burned: &std::collections::HashSet<u64>,
+    burn_list_ids: &std::collections::HashSet<u64>,
+    out: &mut BTreeMap<String, AvailableDownload>,
+) {
+    let size = folder_size(folder);
+    if size == 0 {
+        return;
+    }
+    let name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let relative = folder
+        .strip_prefix(root)
+        .unwrap_or(folder)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let leaf_key = name.to_lowercase();
+    let (game_id, title) = title_to_id.get(&leaf_key).cloned().unwrap_or_else(|| {
+        (local_game_id(&relative), relative.clone())
+    });
+    let game_id = if game_id == 0 {
+        local_game_id(&relative)
+    } else {
+        game_id
+    };
+    let title = if is_local_game_id(game_id) {
+        relative.clone()
+    } else {
+        title
+    };
+    out.insert(
+        relative.to_lowercase(),
+        AvailableDownload {
+            game_id,
+            title,
+            folder: folder.to_path_buf(),
+            size_bytes: size,
+            burned: burned.contains(&game_id),
+            on_burn_list: burn_list_ids.contains(&game_id),
+        },
+    );
+}
+
 /// Recalculate folder size for a burn list entry.
 pub fn folder_size(path: &Path) -> u64 {
     dir_size(path).unwrap_or(0)
@@ -758,10 +810,29 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// ISO path for a unit file: `/{sanitized_title}/{relative}`.
+/// ISO directory for a game. `/` and `\` in the name stay as folders under the disc root.
+pub fn iso_dir_for(game_title: &str) -> String {
+    let folder = crate::download::folder_path_display(game_title);
+    if folder.is_empty() {
+        let fallback = sanitize_filename::sanitize(game_title);
+        if fallback.is_empty() {
+            "game".into()
+        } else {
+            fallback
+        }
+    } else {
+        folder
+    }
+}
+
+/// ISO path for a unit file: `/{path from download root}/{relative}`.
 pub fn iso_path_for(game_title: &str, relative_name: &str) -> String {
-    let folder = sanitize_filename::sanitize(game_title);
-    format!("/{folder}/{relative_name}")
+    let folder = iso_dir_for(game_title);
+    if relative_name.is_empty() {
+        format!("/{folder}")
+    } else {
+        format!("/{folder}/{relative_name}")
+    }
 }
 
 #[cfg(test)]
@@ -1023,6 +1094,14 @@ mod tests {
     }
 
     #[test]
+    fn iso_path_keeps_folders_under_the_download_root() {
+        assert_eq!(
+            iso_path_for("Studio/Year/Deep Game", "DLC extra/bonus.bin"),
+            "/Studio/Year/Deep Game/DLC extra/bonus.bin"
+        );
+    }
+
+    #[test]
     fn unmatched_folders_get_distinct_local_ids() {
         let root = test_dir("locals");
         for name in ["LocalAlpha", "LocalBeta"] {
@@ -1038,6 +1117,26 @@ mod tests {
         assert_ne!(available[0].game_id, available[1].game_id);
         assert!(available.iter().any(|a| a.title == "LocalAlpha"));
         assert!(available.iter().any(|a| a.title == "LocalBeta"));
+
+        let nested = root.join("Studio").join("Year").join("Deep Game");
+        fs::create_dir_all(nested.join("DLC extra")).unwrap();
+        fs::write(nested.join("setup.exe"), b"installer").unwrap();
+        fs::write(nested.join("DLC extra").join("bonus.bin"), b"bonus").unwrap();
+        let available = list_available_downloads(&root, &[], &history, &on_list);
+        assert!(
+            available.iter().any(|a| a.title == "Studio/Year/Deep Game"),
+            "nested game missing: {:?}",
+            available.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+        assert!(
+            !available.iter().any(|a| a.title.contains("DLC")),
+            "DLC folder must stay inside its game"
+        );
+        let deep = available
+            .iter()
+            .find(|a| a.title == "Studio/Year/Deep Game")
+            .unwrap();
+        assert!(deep.size_bytes > 9, "nested size must include the DLC file");
 
         let entries: Vec<_> = available
             .iter()
@@ -1058,7 +1157,7 @@ mod tests {
             BurnOptions::default(),
         );
         assert!(plan.blockers.is_empty());
-        assert_eq!(plan.discs[0].units.len(), 2);
+        assert_eq!(plan.discs[0].units.len(), 3);
         let _ = fs::remove_dir_all(&root);
     }
 }

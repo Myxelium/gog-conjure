@@ -1,7 +1,9 @@
 mod filename;
 mod path;
 
-pub use path::game_folder;
+pub use path::{
+    folder_label, folder_path_display, game_folder, relative_folder, FolderFields,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -81,11 +83,12 @@ impl DownloadQueue {
         client: GogClient,
         game_id: u64,
         game_title: String,
+        folder_name: String,
         files: Vec<DownloadFile>,
         download_root: PathBuf,
         runtime: &tokio::runtime::Handle,
     ) {
-        let game_dir = game_folder(&download_root, &game_title);
+        let game_dir = game_folder(&download_root, &folder_name);
 
         {
             let mut inner = self.inner.lock();
