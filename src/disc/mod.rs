@@ -7,6 +7,7 @@ mod local_id;
 mod media;
 mod models;
 mod pack;
+mod project;
 mod stage;
 mod volid;
 mod xorriso;
@@ -35,4 +36,5 @@ pub use pack::{
     folder_size, list_available_downloads, plan_homogeneous_discs, plan_into_discs,
     planned_files_from_download_files, resolve_disc_file_paths,
 };
+pub use project::BurnProject;
 pub use volid::{sanitize_volid, VOLID_MAX_LEN};

@@ -26,6 +26,8 @@ pub struct BurnPanelActions {
     pub install_xorriso: bool,
     pub new_disc_media: DiscMedia,
     pub reburn: Option<usize>,
+    pub save_project: bool,
+    pub load_project: bool,
 }
 
 impl BurnPanel {
@@ -67,6 +69,8 @@ impl BurnPanel {
             install_xorriso: false,
             new_disc_media: *new_disc_media,
             reburn: None,
+            save_project: false,
+            load_project: false,
         };
 
         ui.horizontal(|ui| {
@@ -520,7 +524,30 @@ fn show_discs_header(
         {
             actions.plan = true;
         }
+
+        if ui
+            .add_enabled(!burning, egui::Button::new("Save project"))
+            .on_hover_text(
+                "Export every disc and the files assigned to it. Open the file later to continue with the same layout.",
+            )
+            .clicked()
+        {
+            actions.save_project = true;
+        }
+        if ui
+            .add_enabled(!burning, egui::Button::new("Load project"))
+            .on_hover_text(
+                "Import a saved project and restore the same files on the same discs, including discs already burned.",
+            )
+            .clicked()
+        {
+            actions.load_project = true;
+        }
     });
+
+    ui.label(theme::meta(
+        "Layouts autosave in this app. Save project writes a file you can load after closing or on another machine.",
+    ));
 
     ui.horizontal(|ui| {
         ui.label(theme::meta("Default split"));

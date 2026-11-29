@@ -106,6 +106,46 @@ const CHECK_ACTIVE: Color32 = Color32::from_rgb(54, 60, 74);
 pub const BRAND: &str = "gog-conjure";
 pub const TAGLINE: &str = "Summon your GOG library to disk.";
 
+const LOGO_PNG: &[u8] = include_bytes!("../assets/logotype.png");
+/// Pixel size of [`LOGO_PNG`]. Height is chosen by the caller; width follows this ratio.
+const LOGO_ASPECT: f32 = 2172.0 / 724.0;
+
+/// Top-bar wordmark. Matches the nav button height so the chrome row does not grow.
+pub const LOGO_CHROME_H: f32 = BTN_HEIGHT;
+/// Login card wordmark. Width stays inside the 380px card after its inner margin.
+pub const LOGO_HERO_H: f32 = 104.0;
+
+/// Draw the wordmark at `height` points, keeping the file's aspect ratio.
+/// Shrinks to the available width instead of stretching.
+pub fn brand_logo(ui: &mut egui::Ui, height: f32) {
+    let mut height = height.max(1.0);
+    let mut width = height * LOGO_ASPECT;
+    let max_w = ui.available_width();
+    if max_w > 1.0 && width > max_w {
+        width = max_w;
+        height = width / LOGO_ASPECT;
+    }
+    let tex = logo_texture(ui.ctx());
+    ui.add(
+        egui::Image::from_texture(&tex)
+            .fit_to_exact_size(egui::vec2(width, height))
+            .alt_text(BRAND),
+    );
+}
+
+/// Decode the wordmark with the `image` crate. egui has no bytes loader installed,
+/// so `Image::from_bytes` only shows the "No image loaders" error.
+fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = Id::new("gog-conjure-logotype");
+    if let Some(tex) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let image = crate::images::decode_cover(LOGO_PNG).expect("assets/logotype.png");
+    let tex = ctx.load_texture("gog-conjure-logotype", image, TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, tex.clone()));
+    tex
+}
+
 /// Placeholder kept so a later paint can commit under the frame fill.
 pub struct WashSlot(egui::layers::ShapeIdx);
 
@@ -570,7 +610,7 @@ pub fn glass_row(hovered: bool, selected: bool) -> GlassFrame {
 /// Width of the square select strip on the right of a library row.
 pub const CHECK_STRIP_W: f32 = 56.0;
 
-/// Square library card. The select strip owns hover and checked feedback.
+/// Square library card. The body opens the game. The select strip checks it for download.
 pub fn game_row_frame() -> GlassFrame {
     GlassFrame {
         frame: Frame::new()
@@ -593,6 +633,19 @@ pub fn check_strip_rect(row: Rect) -> Rect {
         Pos2::new(row.right() - CHECK_STRIP_W, row.top()),
         row.right_bottom(),
     )
+}
+
+/// Lift on the card body, left of the check strip. Fades in over [`ease_hover`].
+pub fn paint_card_lift(painter: &Painter, rect: Rect, hover_t: f32) {
+    let t = hover_t.clamp(0.0, 1.0);
+    if t <= 0.0 || rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        lerp_color(Color32::TRANSPARENT, raised_fill(), t),
+    );
 }
 
 /// Hover fill fades in over [`ease_hover`]. No corners. An unchecked mark stays dim.

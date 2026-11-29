@@ -143,13 +143,13 @@ impl DownloadReadiness {
 }
 
 /// File size/name known from GOG (or prior queue) before the download finishes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedFile {
     pub relative_name: String,
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnListEntry {
     pub game_id: u64,
     pub title: String,
@@ -173,7 +173,7 @@ impl BurnListEntry {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnFile {
     pub path: PathBuf,
     /// Path relative to the game folder (ISO path under `/Title/...`).
@@ -182,7 +182,7 @@ pub struct BurnFile {
 }
 
 /// Atomic placeable chunk for packing (whole game or ordered installer piece).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnUnit {
     pub game_id: u64,
     pub game_title: String,
@@ -212,7 +212,7 @@ impl BurnUnit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiscBurnStatus {
     Empty,
     Planned,
@@ -233,7 +233,7 @@ impl DiscBurnStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscLayout {
     /// 0-based disc index.
     pub index: usize,

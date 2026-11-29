@@ -360,7 +360,7 @@ pub fn planned_files_from_download_files(files: &[crate::gog::DownloadFile]) -> 
     files
         .iter()
         .map(|f| PlannedFile {
-            relative_name: f.name.clone(),
+            relative_name: f.relative_name(),
             size_bytes: f.size,
         })
         .collect()

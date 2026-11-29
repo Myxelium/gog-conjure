@@ -40,7 +40,11 @@ impl QueuePanel {
                     let row = theme::glass_row(hovered, active).show(ui, |ui| {
                         theme::expand_x(ui);
                         ui.label(theme::header(&item.game_title));
-                        ui.label(theme::meta(&item.file.name));
+                        let file_label = match item.file.dlc.as_deref() {
+                            Some(dlc) => format!("{dlc} · {}", item.file.name),
+                            None => item.file.name.clone(),
+                        };
+                        ui.label(theme::meta(&file_label));
                         let fraction = if item.total > 0 {
                             (item.downloaded as f32 / item.total as f32).clamp(0.0, 1.0)
                         } else if item.status == JobStatus::Completed {

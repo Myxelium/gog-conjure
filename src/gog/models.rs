@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const EMBED_BASE: &str = "https://embed.gog.com";
+const API_BASE: &str = "https://api.gog.com";
 
 #[derive(Debug, Clone)]
 pub struct LibraryGame {
@@ -38,6 +39,17 @@ pub struct GameDetails {
     pub background: Option<String>,
     pub installers: Vec<DownloadFile>,
     pub extras: Vec<DownloadFile>,
+    /// Owned DLC installers and extras. Files are stored under a subfolder of the game.
+    pub dlcs: Vec<Dlc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Dlc {
+    pub id: Option<u64>,
+    pub title: String,
+    /// Installers, patches, and language packs.
+    pub installers: Vec<DownloadFile>,
+    pub extras: Vec<DownloadFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +61,8 @@ pub struct DownloadFile {
     pub language: Option<String>,
     pub downlink: String,
     pub kind: FileKind,
+    /// Set when this file belongs to a DLC. The value is the folder name under the game.
+    pub dlc: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +74,18 @@ pub enum FileKind {
 }
 
 impl GameDetails {
+    pub fn iter_files(&self) -> impl Iterator<Item = &DownloadFile> {
+        self.installers.iter().chain(self.extras.iter()).chain(
+            self.dlcs
+                .iter()
+                .flat_map(|dlc| dlc.installers.iter().chain(dlc.extras.iter())),
+        )
+    }
+
+    pub fn download_files(&self) -> Vec<DownloadFile> {
+        self.iter_files().cloned().collect()
+    }
+
     pub fn from_json(id: u64, value: Value) -> Result<Self> {
         let title = value
             .get("title")
@@ -105,6 +131,12 @@ impl GameDetails {
             }
         }
 
+        let mut dlcs = Vec::new();
+        if let Some(list) = value.get("dlcs").and_then(|v| v.as_array()) {
+            let mut folders = std::collections::HashSet::new();
+            parse_embed_dlcs(list, &mut dlcs, &mut folders);
+        }
+
         let mut details = Self {
             id,
             title,
@@ -112,9 +144,26 @@ impl GameDetails {
             background,
             installers,
             extras,
+            dlcs,
         };
         ensure_unique_ids(&mut details);
         Ok(details)
+    }
+}
+
+impl DownloadFile {
+    pub fn relative_name(&self) -> String {
+        match self.dlc.as_deref() {
+            Some(title) => format!("{}/{}", dlc_folder_name(title), self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    pub fn dest_dir(&self, game_dir: &std::path::Path) -> std::path::PathBuf {
+        match self.dlc.as_deref() {
+            Some(title) => game_dir.join(dlc_folder_name(title)),
+            None => game_dir.to_path_buf(),
+        }
     }
 }
 
@@ -253,6 +302,7 @@ fn parse_file_node(
         language: language.map(|s| s.to_string()),
         downlink,
         kind,
+        dlc: None,
     })
 }
 
@@ -267,12 +317,20 @@ fn resolve_downlink_field(node: &Value) -> Option<String> {
 }
 
 fn absolutize_gog_url(url: &str) -> String {
+    absolutize_against(url, EMBED_BASE)
+}
+
+fn absolutize_api_url(url: &str) -> String {
+    absolutize_against(url, API_BASE)
+}
+
+fn absolutize_against(url: &str, base: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
         url.to_string()
     } else if url.starts_with('/') {
-        format!("{EMBED_BASE}{url}")
+        format!("{base}{url}")
     } else {
-        format!("{EMBED_BASE}/{url}")
+        format!("{base}/{url}")
     }
 }
 
@@ -377,11 +435,16 @@ pub fn file_label(file: &DownloadFile) -> String {
 pub fn ensure_unique_ids(details: &mut GameDetails) {
     use std::collections::HashSet;
     let mut seen = HashSet::new();
-    for file in details
-        .installers
-        .iter_mut()
-        .chain(details.extras.iter_mut())
-    {
+    assign_unique_ids(&mut details.installers, &mut seen);
+    assign_unique_ids(&mut details.extras, &mut seen);
+    for dlc in &mut details.dlcs {
+        assign_unique_ids(&mut dlc.installers, &mut seen);
+        assign_unique_ids(&mut dlc.extras, &mut seen);
+    }
+}
+
+fn assign_unique_ids(files: &mut [DownloadFile], seen: &mut std::collections::HashSet<String>) {
+    for file in files {
         let base = file.id.clone();
         let mut id = base.clone();
         let mut n = 1;
@@ -391,6 +454,377 @@ pub fn ensure_unique_ids(details: &mut GameDetails) {
         }
         file.id = id;
     }
+}
+
+fn dlc_folder_name(title: &str) -> String {
+    let clean = sanitize_filename::sanitize(title);
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "DLC".into()
+    } else {
+        clean
+    }
+}
+
+fn unique_dlc_title(title: &str, folders: &mut std::collections::HashSet<String>) -> String {
+    let base = {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            "DLC"
+        } else {
+            trimmed
+        }
+    };
+    let mut candidate = base.to_string();
+    let mut n = 2;
+    loop {
+        let folder = dlc_folder_name(&candidate).to_lowercase();
+        if folders.insert(folder) {
+            return candidate;
+        }
+        candidate = format!("{base} ({n})");
+        n += 1;
+    }
+}
+
+/// Embed `gameDetails` shape: `dlcs` is an array of objects with the same
+/// `downloads` / `extras` / nested `dlcs` fields as the base game.
+fn parse_embed_dlcs(
+    list: &[Value],
+    out: &mut Vec<Dlc>,
+    folders: &mut std::collections::HashSet<String>,
+) {
+    for node in list {
+        let raw_title = node.get("title").and_then(|v| v.as_str()).unwrap_or("DLC");
+        let id = json_u64(node.get("id"));
+
+        let mut installers = Vec::new();
+        let mut extras = Vec::new();
+        if let Some(downloads) = node.get("downloads") {
+            if let Some(blocks) = downloads.as_array() {
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    parse_download_block(block, block_idx, &mut installers);
+                }
+            } else if downloads.is_object() {
+                let (parsed_installers, parsed_extras) = parse_catalog_downloads(downloads, id);
+                installers.extend(parsed_installers);
+                extras.extend(parsed_extras);
+            }
+        }
+        if let Some(extra_list) = node.get("extras").and_then(|v| v.as_array()) {
+            for (idx, extra) in extra_list.iter().enumerate() {
+                if let Some(file) = parse_file_node(extra, None, None, FileKind::Extra, idx) {
+                    extras.push(file);
+                }
+            }
+        }
+        if !installers.is_empty() || !extras.is_empty() {
+            let title = unique_dlc_title(raw_title, folders);
+            stamp_dlc(&mut installers, &mut extras, &title);
+            out.push(Dlc {
+                id,
+                title,
+                installers,
+                extras,
+            });
+        }
+        if let Some(nested) = node.get("dlcs").and_then(|v| v.as_array()) {
+            parse_embed_dlcs(nested, out, folders);
+        }
+    }
+}
+
+fn stamp_dlc(installers: &mut [DownloadFile], extras: &mut [DownloadFile], title: &str) {
+    for file in installers.iter_mut().chain(extras.iter_mut()) {
+        file.dlc = Some(title.to_string());
+    }
+    disambiguate_names(installers);
+    disambiguate_names(extras);
+}
+
+fn disambiguate_names(files: &mut [DownloadFile]) {
+    use std::collections::HashMap;
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    for file in files.iter() {
+        *totals.entry(file.name.to_lowercase()).or_insert(0) += 1;
+    }
+    for file in files.iter_mut() {
+        if totals.get(&file.name.to_lowercase()).copied().unwrap_or(0) <= 1 {
+            continue;
+        }
+        let mut bits = Vec::new();
+        if let Some(os) = &file.os {
+            bits.push(os.clone());
+        }
+        if let Some(lang) = &file.language {
+            bits.push(lang.clone());
+        }
+        bits.push(file.id.clone());
+        file.name = format!("{} ({})", file.name, bits.join(" · "));
+    }
+}
+
+/// Catalog product document (`api.gog.com/products/{id}?expand=downloads,expanded_dlcs`).
+///
+/// `expanded_dlcs` is preferred. When that array is empty, [`dlc_ids_pending`]
+/// lists ids from `dlcs.products` that still need a second request.
+pub fn dlcs_from_product_json(
+    root: &Value,
+    owned: Option<&std::collections::HashSet<u64>>,
+) -> Vec<Dlc> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut folders = std::collections::HashSet::new();
+    if let Some(id) = json_u64(root.get("id")) {
+        seen_ids.insert(id);
+    }
+    if let Some(list) = root.get("expanded_dlcs").and_then(|v| v.as_array()) {
+        for product in list {
+            push_catalog_dlc(product, owned, &mut out, &mut seen_ids, &mut folders);
+        }
+    }
+    out
+}
+
+/// Products returned by `GET /products?ids=…&expand=downloads,expanded_dlcs`.
+pub fn dlcs_from_product_list(
+    products: &[Value],
+    owned: Option<&std::collections::HashSet<u64>>,
+) -> Vec<Dlc> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut folders = std::collections::HashSet::new();
+    for product in products {
+        push_catalog_dlc(product, owned, &mut out, &mut seen_ids, &mut folders);
+    }
+    out
+}
+
+/// DLC product ids that still need `GET /products?ids=…` because they were not inlined.
+pub fn dlc_ids_pending(root: &Value) -> Vec<u64> {
+    let mut ids = Vec::new();
+    if let Some(list) = root.get("expanded_dlcs").and_then(|v| v.as_array()) {
+        let inlined = !list.is_empty()
+            && list.iter().all(|product| {
+                product.get("downloads").is_some() || product.get("expanded_dlcs").is_some()
+            });
+        if inlined {
+            return Vec::new();
+        }
+        for product in list {
+            if product.get("downloads").is_none() {
+                if let Some(id) = json_u64(product.get("id")) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if let Some(products) = root.pointer("/dlcs/products").and_then(|v| v.as_array()) {
+        for product in products {
+            if let Some(id) = json_u64(product.get("id")) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Keep catalog DLCs, and any embed-only titles the catalog response did not include.
+pub fn merge_dlcs(embed: Vec<Dlc>, product: Vec<Dlc>) -> Vec<Dlc> {
+    if product.is_empty() {
+        return embed;
+    }
+    let mut folders: std::collections::HashSet<String> = product
+        .iter()
+        .map(|dlc| dlc_folder_name(&dlc.title).to_lowercase())
+        .collect();
+    let mut out = product;
+    for mut dlc in embed {
+        let folder = dlc_folder_name(&dlc.title).to_lowercase();
+        if !folders.insert(folder) {
+            continue;
+        }
+        let title = dlc.title.clone();
+        stamp_dlc(&mut dlc.installers, &mut dlc.extras, &title);
+        out.push(dlc);
+    }
+    out
+}
+
+fn push_catalog_dlc(
+    product: &Value,
+    owned: Option<&std::collections::HashSet<u64>>,
+    out: &mut Vec<Dlc>,
+    seen_ids: &mut std::collections::HashSet<u64>,
+    folders: &mut std::collections::HashSet<String>,
+) {
+    let id = json_u64(product.get("id"));
+    if let Some(id) = id {
+        if !seen_ids.insert(id) {
+            return;
+        }
+    }
+    let owned_by_user = match (id, owned) {
+        (Some(id), Some(set)) => set.contains(&id),
+        _ => true,
+    };
+    let installable = product.get("is_installable").and_then(|v| v.as_bool()) != Some(false);
+
+    let raw_title = product
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("DLC");
+    if owned_by_user && installable {
+        if let Some(downloads) = product.get("downloads") {
+            let (mut installers, mut extras) = parse_catalog_downloads(downloads, id);
+            if !installers.is_empty() || !extras.is_empty() {
+                let title = unique_dlc_title(raw_title, folders);
+                stamp_dlc(&mut installers, &mut extras, &title);
+                out.push(Dlc {
+                    id,
+                    title,
+                    installers,
+                    extras,
+                });
+            }
+        }
+    }
+    if let Some(nested) = product.get("expanded_dlcs").and_then(|v| v.as_array()) {
+        for child in nested {
+            push_catalog_dlc(child, owned, out, seen_ids, folders);
+        }
+    }
+}
+
+fn parse_catalog_downloads(
+    downloads: &Value,
+    product_id: Option<u64>,
+) -> (Vec<DownloadFile>, Vec<DownloadFile>) {
+    let mut installers = Vec::new();
+    let mut extras = Vec::new();
+    let Some(obj) = downloads.as_object() else {
+        return (installers, extras);
+    };
+    for (category, kind, bonus) in [
+        ("installers", FileKind::Installer, false),
+        ("patches", FileKind::Patch, false),
+        ("language_packs", FileKind::LanguagePack, false),
+        ("bonus_content", FileKind::Extra, true),
+    ] {
+        let Some(groups) = obj.get(category).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for group in groups {
+            let parsed = parse_catalog_group(group, kind, product_id);
+            if bonus {
+                extras.extend(parsed);
+            } else {
+                installers.extend(parsed);
+            }
+        }
+    }
+    (installers, extras)
+}
+
+fn parse_catalog_group(
+    group: &Value,
+    kind: FileKind,
+    product_id: Option<u64>,
+) -> Vec<DownloadFile> {
+    let count = group.get("count").and_then(|v| v.as_u64());
+    let total_size = parse_size(group.get("total_size"));
+    if count == Some(0) && total_size == 0 {
+        return Vec::new();
+    }
+    let Some(files) = group.get("files").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let group_name = group
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let os = group.get("os").and_then(|v| v.as_str()).map(normalize_os);
+    let language = group
+        .get("language_full")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            group
+                .get("language")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let os_for_kind = match kind {
+        FileKind::Extra => None,
+        _ => os,
+    };
+    let language_for_kind = match kind {
+        FileKind::Extra => None,
+        _ => language,
+    };
+
+    let mut out = Vec::new();
+    for (idx, file) in files.iter().enumerate() {
+        let Some(downlink) = file.get("downlink").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let file_id = file
+            .get("id")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => format!("{idx}"),
+            })
+            .unwrap_or_else(|| format!("{idx}"));
+        let mut size = parse_size(file.get("size"));
+        if size == 0 && files.len() == 1 {
+            size = total_size;
+        }
+        let name = if files.len() == 1 {
+            if group_name.is_empty() {
+                file_id.clone()
+            } else {
+                group_name.clone()
+            }
+        } else if group_name.is_empty() {
+            file_id.clone()
+        } else {
+            format!("{group_name} ({file_id})")
+        };
+        let id = match product_id {
+            Some(product) => format!("dlc-{product}-{file_id}"),
+            None => format!("dlc-{file_id}"),
+        };
+        out.push(DownloadFile {
+            id,
+            name,
+            size,
+            os: os_for_kind.clone(),
+            language: language_for_kind.clone(),
+            downlink: absolutize_api_url(downlink),
+            kind,
+            dlc: None,
+        });
+    }
+    out
+}
+
+fn json_u64(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| value.as_str()?.parse().ok())
 }
 
 pub fn parse_owned_ids(value: Value) -> Result<Vec<u64>> {
@@ -578,5 +1012,163 @@ mod tests {
             Some("https://images.gog.com/abc_glx_bg_top_padding_7.jpg?namespace=gamesdb")
         );
         assert_eq!(background_from_gamesdb(&json!({})), None);
+    }
+
+    #[test]
+    fn parses_embed_dlcs_including_nested() {
+        let value = json!({
+            "title": "Base Game",
+            "downloads": [[
+                "English",
+                { "windows": [{
+                    "id": "base",
+                    "name": "setup_base.exe",
+                    "size": "10 MB",
+                    "manualUrl": "/downlink/base/setup_base.exe"
+                }]}
+            ]],
+            "extras": [],
+            "dlcs": [{
+                "id": 7,
+                "title": "Hearts of Stone",
+                "downloads": [[
+                    "English",
+                    { "windows": [{
+                        "id": "hos",
+                        "name": "setup_hos.exe",
+                        "size": "2 GB",
+                        "manualUrl": "/downlink/hos/setup_hos.exe"
+                    }]}
+                ]],
+                "extras": [{
+                    "name": "soundtrack.zip",
+                    "size": "40 MB",
+                    "manualUrl": "/downlink/hos/soundtrack.zip"
+                }],
+                "dlcs": [{
+                    "title": "Bonus Quest",
+                    "downloads": [[
+                        "English",
+                        { "linux": [{
+                            "name": "setup_quest.sh",
+                            "size": "5 MB",
+                            "manualUrl": "/downlink/quest/setup_quest.sh"
+                        }]}
+                    ]],
+                    "extras": []
+                }]
+            }]
+        });
+        let details = GameDetails::from_json(1, value).unwrap();
+        assert_eq!(details.dlcs.len(), 2);
+        assert_eq!(details.dlcs[0].title, "Hearts of Stone");
+        assert_eq!(details.dlcs[0].id, Some(7));
+        assert_eq!(details.dlcs[0].installers.len(), 1);
+        assert_eq!(details.dlcs[0].extras.len(), 1);
+        assert_eq!(
+            details.dlcs[0].installers[0].dlc.as_deref(),
+            Some("Hearts of Stone")
+        );
+        assert_eq!(
+            details.dlcs[0].installers[0].relative_name(),
+            "Hearts of Stone/setup_hos.exe"
+        );
+        assert_eq!(details.dlcs[1].title, "Bonus Quest");
+        assert_eq!(details.dlcs[1].installers[0].os.as_deref(), Some("linux"));
+        assert_eq!(details.download_files().len(), 4);
+    }
+
+    #[test]
+    fn catalog_dlcs_keep_owned_installers_and_split_parts() {
+        let value = json!({
+            "id": 1,
+            "title": "Base",
+            "expanded_dlcs": [
+                {
+                    "id": 2,
+                    "title": "Hearts of Stone",
+                    "is_installable": true,
+                    "downloads": {
+                        "installers": [{
+                            "name": "Hearts of Stone",
+                            "os": "windows",
+                            "language": "en",
+                            "language_full": "English",
+                            "total_size": 1000,
+                            "files": [
+                                {"id": "part0", "size": 400, "downlink": "https://api.gog.com/products/2/downlink/installer/part0"},
+                                {"id": "part1", "size": 600, "downlink": "https://api.gog.com/products/2/downlink/installer/part1"}
+                            ]
+                        }],
+                        "patches": [{
+                            "name": "Update",
+                            "os": "osx",
+                            "language_full": "English",
+                            "files": [{
+                                "id": "patch0",
+                                "size": 10,
+                                "downlink": "/products/2/downlink/patch/patch0"
+                            }]
+                        }],
+                        "bonus_content": [{
+                            "name": "Soundtrack",
+                            "count": 1,
+                            "total_size": 50,
+                            "files": [{
+                                "id": 9,
+                                "size": 50,
+                                "downlink": "https://api.gog.com/products/2/downlink/product_bonus/9"
+                            }]
+                        }]
+                    }
+                },
+                {
+                    "id": 3,
+                    "title": "Not Owned",
+                    "is_installable": true,
+                    "downloads": {
+                        "installers": [{
+                            "name": "Skip",
+                            "os": "windows",
+                            "language_full": "English",
+                            "files": [{
+                                "id": "nope",
+                                "size": 1,
+                                "downlink": "https://api.gog.com/dl/nope"
+                            }]
+                        }]
+                    }
+                }
+            ]
+        });
+        let mut owned = std::collections::HashSet::new();
+        owned.insert(2);
+        let dlcs = dlcs_from_product_json(&value, Some(&owned));
+        assert_eq!(dlcs.len(), 1);
+        assert_eq!(dlcs[0].title, "Hearts of Stone");
+        assert_eq!(dlcs[0].installers.len(), 3);
+        assert_eq!(dlcs[0].extras.len(), 1);
+        assert_eq!(dlcs[0].extras[0].kind, FileKind::Extra);
+        assert!(dlcs[0].extras[0].os.is_none());
+        let names: Vec<_> = dlcs[0].installers.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.iter().any(|n| n.contains("part0")));
+        assert!(names.iter().any(|n| n.contains("part1")));
+        assert_eq!(dlcs[0].installers[2].os.as_deref(), Some("mac"));
+        assert_eq!(dlcs[0].installers[2].kind, FileKind::Patch);
+        assert!(dlcs[0].installers[2]
+            .downlink
+            .starts_with("https://api.gog.com/"));
+        assert!(dlc_ids_pending(&value).is_empty());
+    }
+
+    #[test]
+    fn pending_dlc_ids_when_expansion_is_empty() {
+        let value = json!({
+            "id": 1,
+            "expanded_dlcs": [],
+            "dlcs": { "products": [{"id": 9}, {"id": "10"}] }
+        });
+        assert_eq!(dlc_ids_pending(&value), vec![9, 10]);
+        assert!(dlcs_from_product_json(&value, None).is_empty());
     }
 }

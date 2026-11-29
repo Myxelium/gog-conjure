@@ -124,13 +124,19 @@ impl LibraryPanel {
                     // `show_rows` starts one stride above the viewport. Keep the scroll clip
                     // so that row does not draw over the controls above the list.
                     row_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    if show_game_row(&mut row_ui, game, checked, images, request_image) {
-                        if checked.contains(&game.id) {
-                            checked.remove(&game.id);
-                        } else {
-                            checked.insert(game.id);
-                        }
+                    let click = show_game_row(
+                        &mut row_ui,
+                        game,
+                        *selected_id == Some(game.id),
+                        checked,
+                        images,
+                        request_image,
+                    );
+                    if click.open {
                         *selected_id = Some(game.id);
+                    }
+                    if click.toggle_check && !checked.remove(&game.id) {
+                        checked.insert(game.id);
                     }
                 }
             });
@@ -152,13 +158,21 @@ fn enqueue_thumb(images: &ImageCache, game: &LibraryGame, request_image: &mut dy
     }
 }
 
+struct GameRowClick {
+    /// Show this game. Does not change download selection.
+    open: bool,
+    /// Toggle whether this game is included in Download / Plan.
+    toggle_check: bool,
+}
+
 fn show_game_row(
     ui: &mut Ui,
     game: &LibraryGame,
+    displayed: bool,
     checked: &HashSet<u64>,
     images: &ImageCache,
     request_image: &mut dyn FnMut(String),
-) -> bool {
+) -> GameRowClick {
     let is_checked = checked.contains(&game.id);
 
     let candidates = game
@@ -192,7 +206,11 @@ fn show_game_row(
             let text_w = ui.available_width().max(72.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
-                ui.add(Label::new(theme::header(&game.title)).wrap());
+                ui.add(
+                    Label::new(theme::header(&game.title))
+                        .wrap()
+                        .selectable(false),
+                );
             });
         });
     });
@@ -201,19 +219,49 @@ fn show_game_row(
         theme::commit_art_wash(ui, slot, row.response.rect, tex, 0);
     }
 
-    let strip = theme::check_strip_rect(row.response.rect);
-    let response = ui.interact(
-        strip,
-        theme::hover_id(ui, game.id).with("check"),
-        Sense::click(),
+    let row_rect = row.response.rect;
+    let strip = theme::check_strip_rect(row_rect);
+    let body = egui::Rect::from_min_max(
+        row_rect.left_top(),
+        egui::pos2(strip.left(), row_rect.bottom()),
     );
+    #[cfg(test)]
+    ui.data_mut(|data| {
+        data.insert_temp(egui::Id::new(("lib_row_body", game.id)), body);
+        data.insert_temp(egui::Id::new(("lib_row_check", game.id)), strip);
+    });
+
+    let open = ui
+        .interact(
+            body,
+            theme::hover_id(ui, game.id).with("open"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let open_t = theme::ease_hover(
+        ui,
+        theme::hover_id(ui, game.id).with("open_ease"),
+        displayed || open.hovered(),
+    );
+    theme::paint_card_lift(ui.painter(), body, open_t);
+
+    let check = ui
+        .interact(
+            strip,
+            theme::hover_id(ui, game.id).with("check"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hover_t = theme::ease_hover(
         ui,
         theme::hover_id(ui, game.id).with("check_ease"),
-        response.hovered(),
+        check.hovered(),
     );
     theme::paint_check_strip(ui.painter(), strip, hover_t, is_checked);
-    response.clicked()
+    GameRowClick {
+        open: open.clicked(),
+        toggle_check: check.clicked(),
+    }
 }
 
 fn fit_thumb(tex: &TextureHandle, height: f32) -> Vec2 {
@@ -273,5 +321,101 @@ mod tests {
             "requested {} covers for 300 games",
             requested.len()
         );
+    }
+
+    #[test]
+    fn card_opens_game_and_check_toggles_download() {
+        let games = vec![LibraryGame {
+            id: 7,
+            title: "Opened".into(),
+            image: None,
+            slug: None,
+        }];
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 760.0));
+
+        let mut selected = None;
+        let mut checked = HashSet::new();
+        run_library(&ctx, screen, &games, &mut selected, &mut checked, None);
+        let body: egui::Rect = ctx
+            .data(|data| data.get_temp(egui::Id::new(("lib_row_body", 7u64))))
+            .expect("card body");
+        let strip: egui::Rect = ctx
+            .data(|data| data.get_temp(egui::Id::new(("lib_row_check", 7u64))))
+            .expect("check strip");
+
+        run_library(
+            &ctx,
+            screen,
+            &games,
+            &mut selected,
+            &mut checked,
+            Some(body.center()),
+        );
+        assert_eq!(selected, Some(7));
+        assert!(checked.is_empty(), "opening a card must not check it");
+
+        run_library(
+            &ctx,
+            screen,
+            &games,
+            &mut selected,
+            &mut checked,
+            Some(strip.center()),
+        );
+        assert_eq!(selected, Some(7));
+        assert!(checked.contains(&7), "the check mark selects for download");
+
+        run_library(
+            &ctx,
+            screen,
+            &games,
+            &mut selected,
+            &mut checked,
+            Some(strip.center()),
+        );
+        assert!(checked.is_empty(), "the check mark toggles back off");
+        assert_eq!(selected, Some(7), "unchecking keeps the game open");
+    }
+
+    fn run_library(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        games: &[LibraryGame],
+        selected: &mut Option<u64>,
+        checked: &mut HashSet<u64>,
+        click: Option<egui::Pos2>,
+    ) {
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut filter = String::new();
+                    let mut images = ImageCache::default();
+                    LibraryPanel::show(
+                        ui,
+                        games,
+                        &mut filter,
+                        selected,
+                        checked,
+                        &mut images,
+                        &mut |_| {},
+                    );
+                });
+            });
+            if click.is_none() {
+                break;
+            }
+        }
     }
 }

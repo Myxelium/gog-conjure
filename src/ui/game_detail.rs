@@ -65,10 +65,16 @@ impl GameDetailPanel {
                             ui.label(theme::meta(slug));
                         }
                     }
+                    let dlc_files: usize = details
+                        .dlcs
+                        .iter()
+                        .map(|dlc| dlc.installers.len() + dlc.extras.len())
+                        .sum();
                     ui.label(theme::meta(format!(
-                        "{} installer file(s) · {} extra(s)",
+                        "{} installer file(s) · {} extra(s) · {} DLC file(s)",
                         details.installers.len(),
-                        details.extras.len()
+                        details.extras.len(),
+                        dlc_files
                     )));
                 });
             });
@@ -105,6 +111,48 @@ impl GameDetailPanel {
                     }
                 });
 
+                section_card(ui, "dlcs", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::header("DLCs"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("All DLCs").clicked() {
+                                for file in details
+                                    .dlcs
+                                    .iter()
+                                    .flat_map(|dlc| dlc.installers.iter().chain(dlc.extras.iter()))
+                                {
+                                    selected.insert(file.id.clone());
+                                }
+                            }
+                            if ui.button("None").clicked() {
+                                for file in details
+                                    .dlcs
+                                    .iter()
+                                    .flat_map(|dlc| dlc.installers.iter().chain(dlc.extras.iter()))
+                                {
+                                    selected.remove(&file.id);
+                                }
+                            }
+                        });
+                    });
+                    ui.label(theme::meta("Owned expansions."));
+                    if details.dlcs.is_empty() {
+                        ui.label(theme::meta("No DLCs listed for this title."));
+                    } else {
+                        for dlc in &details.dlcs {
+                            ui.add_space(6.0);
+                            ui.label(theme::header(&dlc.title).size(16.0));
+                            if dlc.installers.is_empty() && dlc.extras.is_empty() {
+                                ui.label(theme::meta("No files listed."));
+                                continue;
+                            }
+                            for file in dlc.installers.iter().chain(dlc.extras.iter()) {
+                                draw_file_checkbox(ui, file, selected);
+                            }
+                        }
+                    }
+                });
+
                 section_card(ui, "extras", |ui| {
                     ui.horizontal(|ui| {
                         ui.label(theme::header("Extras (optional)"));
@@ -128,9 +176,7 @@ impl GameDetailPanel {
             });
 
         let selected_files: Vec<DownloadFile> = details
-            .installers
-            .iter()
-            .chain(details.extras.iter())
+            .iter_files()
             .filter(|f| selected.contains(&f.id))
             .cloned()
             .collect();
@@ -176,7 +222,9 @@ fn draw_file_checkbox(ui: &mut Ui, file: &DownloadFile, selected: &mut HashSet<S
     let mut checked = selected.contains(&file.id);
     let label = match file.kind {
         FileKind::Extra => format!("[extra] {}", file_label(file)),
-        _ => file_label(file),
+        FileKind::Patch => format!("[patch] {}", file_label(file)),
+        FileKind::LanguagePack => format!("[language pack] {}", file_label(file)),
+        FileKind::Installer => file_label(file),
     };
     if ui.checkbox(&mut checked, label).changed() {
         if checked {

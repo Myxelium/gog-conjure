@@ -12,12 +12,12 @@ use crate::disc::{
     create_burner, folder_size, install_xorriso, is_local_game_id, joliet_file_limit_error,
     list_available_downloads, plan_homogeneous_discs, plan_into_discs,
     planned_files_from_download_files, resolve_disc_file_paths, xorriso_udf_error,
-    AvailableDownload, BurnEvent, BurnHistory, BurnListEntry, BurnOptions, BurnPlan,
+    AvailableDownload, BurnEvent, BurnHistory, BurnListEntry, BurnOptions, BurnPlan, BurnProject,
     DiscBurnStatus, DiscBurner, DiscLayout, DiscMedia, DownloadReadiness, OpticalDrive,
     PackageManager, SplitPolicy,
 };
 use crate::download::{game_folder, DownloadQueue, JobStatus, QueueEvent, QueueItem};
-use crate::gog::{DownloadFile, GameDetails, GogClient, LibraryGame};
+use crate::gog::{DownloadFile, FileKind, GameDetails, GogClient, LibraryGame};
 use crate::images::{cover_url_candidates, direct_image_url, CoverSize, ImageCache};
 use crate::theme;
 use crate::ui::{
@@ -103,6 +103,8 @@ pub struct ConjureApp {
     burn_new_media: DiscMedia,
     burn_default_options: BurnOptions,
     burn_history: BurnHistory,
+    /// Last autosaved project JSON. Compared each frame so a close or crash keeps the layout.
+    burn_project_saved: String,
     burn_available: Vec<AvailableDownload>,
     burn_available_filter: String,
     burner: Box<dyn DiscBurner>,
@@ -141,6 +143,11 @@ impl ConjureApp {
         // Do not call list_drives() here. On Windows, IMAPI/COM during eframe creation has
         // aborted the process before the GUI appears; scan once the first frame runs.
         let burn_default_options = BurnOptions::default();
+        let (burn_project, burn_project_error) = match BurnProject::load_autosave() {
+            Ok(project) => (project, None),
+            Err(err) => (BurnProject::default(), Some(err)),
+        };
+        let burn_project_saved = burn_project.to_json().unwrap_or_default();
 
         let mut app = Self {
             runtime,
@@ -170,12 +177,16 @@ impl ConjureApp {
             queue,
             queue_items: Vec::new(),
             queue_rx,
-            burn_split: SplitPolicy::WhenOversized,
-            burn_list: Vec::new(),
-            burn_plan: BurnPlan::default(),
-            burn_new_media: DiscMedia::default_for_new(),
+            burn_split: burn_project.split,
+            burn_list: burn_project.list,
+            burn_plan: BurnPlan {
+                discs: burn_project.discs,
+                ..BurnPlan::default()
+            },
+            burn_new_media: burn_project.new_disc_media,
             burn_default_options,
             burn_history: BurnHistory::load(),
+            burn_project_saved,
             burn_available: Vec::new(),
             burn_available_filter: String::new(),
             burner,
@@ -197,8 +208,109 @@ impl ConjureApp {
         if app.auth.is_logged_in() {
             app.refresh_library();
         }
+        if let Some(err) = burn_project_error {
+            app.status = format!("Could not restore burn project: {err}");
+        }
 
         app
+    }
+
+    fn burn_project_snapshot(&self) -> BurnProject {
+        BurnProject {
+            download_root: self.config.download_root.clone(),
+            split: self.burn_split,
+            new_disc_media: self.burn_new_media,
+            list: self.burn_list.clone(),
+            discs: self.burn_plan.discs.clone(),
+            ..BurnProject::default()
+        }
+    }
+
+    fn autosave_burn_project(&mut self) {
+        let project = self.burn_project_snapshot();
+        let Ok(json) = project.to_json() else {
+            return;
+        };
+        if json == self.burn_project_saved {
+            return;
+        }
+        if BurnProject::save_autosave(&project).is_ok() {
+            self.burn_project_saved = json;
+        }
+    }
+
+    fn export_burn_project(&mut self) {
+        let project = self.burn_project_snapshot();
+        let path = self.runtime.block_on(async {
+            rfd::AsyncFileDialog::new()
+                .set_title("Save burn project")
+                .set_file_name("gog-conjure-burn.json")
+                .add_filter("Burn project", &["json"])
+                .save_file()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        });
+        let Some(path) = path else {
+            return;
+        };
+        match project.write_to(&path) {
+            Ok(()) => {
+                if BurnProject::save_autosave(&project).is_ok() {
+                    if let Ok(json) = project.to_json() {
+                        self.burn_project_saved = json;
+                    }
+                }
+                self.status = format!(
+                    "Saved burn project ({}) to {}.",
+                    project.summary(),
+                    path.display()
+                );
+            }
+            Err(err) => self.status = format!("Could not save burn project: {err}"),
+        }
+    }
+
+    fn import_burn_project(&mut self) {
+        if self.burn_rx.is_some() {
+            self.status = "Cannot load a project while a burn is in progress.".into();
+            return;
+        }
+        let path = self.runtime.block_on(async {
+            rfd::AsyncFileDialog::new()
+                .set_title("Load burn project")
+                .add_filter("Burn project", &["json"])
+                .pick_file()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        });
+        let Some(path) = path else {
+            return;
+        };
+        match BurnProject::read_from(&path) {
+            Ok(project) => {
+                let note = self.apply_burn_project(project);
+                self.status = format!("Loaded burn project ({note}) from {}.", path.display());
+            }
+            Err(err) => self.status = format!("Could not load burn project: {err}"),
+        }
+    }
+
+    fn apply_burn_project(&mut self, project: BurnProject) -> String {
+        let mut note = project.summary();
+        let missing = project.missing_file_count();
+        if missing > 0 {
+            note = format!("{note}; {missing} file(s) not on disk yet");
+        }
+        self.burn_split = project.split;
+        self.burn_new_media = project.new_disc_media;
+        self.burn_list = project.list;
+        self.burn_plan.discs = project.discs;
+        self.burn_plan.blockers.clear();
+        self.burn_plan.warnings.clear();
+        self.refresh_burn_readiness();
+        self.refresh_available_downloads();
+        self.autosave_burn_project();
+        note
     }
 
     fn refresh_library(&mut self) {
@@ -213,6 +325,28 @@ impl ConjureApp {
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncMsg::Library(result));
         });
+    }
+
+    /// Check or clear every file checkbox for the game currently open on the detail page.
+    fn set_open_game_files(&mut self, all: bool) {
+        let open = self.selected_game;
+        let ids: Vec<String> = {
+            let Some(details) = self
+                .details
+                .as_ref()
+                .filter(|details| Some(details.id) == open)
+            else {
+                return;
+            };
+            details.iter_files().map(|file| file.id.clone()).collect()
+        };
+        if all {
+            self.selected_files.extend(ids);
+        } else {
+            for id in ids {
+                self.selected_files.remove(&id);
+            }
+        }
     }
 
     fn load_details(&mut self, id: u64) {
@@ -586,7 +720,7 @@ impl ConjureApp {
         }
     }
 
-    /// Fetch details for every checked game and queue all installers + extras.
+    /// Fetch details for every checked game and queue installers, extras, and DLCs.
     fn queue_checked_games(&mut self, add_to_burn: bool) {
         if self.checked_games.is_empty() || self.batch_queueing {
             return;
@@ -624,11 +758,7 @@ impl ConjureApp {
             for (game_id, title) in jobs {
                 match client.game_details(game_id).await {
                     Ok(details) => {
-                        let files: Vec<DownloadFile> = details
-                            .installers
-                            .into_iter()
-                            .chain(details.extras.into_iter())
-                            .collect();
+                        let files = details.download_files();
                         if files.is_empty() {
                             failed += 1;
                             errors.push(format!("{title}: no downloadable files"));
@@ -1016,7 +1146,7 @@ impl ConjureApp {
             .queue_items
             .iter()
             .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
-            .map(|j| (j.game_id, j.file.name.to_lowercase()))
+            .map(|j| (j.game_id, j.file.relative_name().to_lowercase()))
             .collect();
 
         self.batch_queueing = true;
@@ -1039,19 +1169,20 @@ impl ConjureApp {
             for (game_id, title, planned_names) in jobs {
                 match client.game_details(game_id).await {
                     Ok(details) => {
-                        let mut files: Vec<DownloadFile> = details
-                            .installers
-                            .into_iter()
-                            .chain(details.extras.into_iter())
-                            .collect();
+                        let mut files = details.download_files();
                         if !planned_names.is_empty() {
                             files.retain(|f| {
-                                planned_names
-                                    .iter()
-                                    .any(|n| n.eq_ignore_ascii_case(&f.name))
+                                let relative = f.relative_name();
+                                planned_names.iter().any(|n| {
+                                    n.eq_ignore_ascii_case(&relative)
+                                        || n.eq_ignore_ascii_case(&f.name)
+                                })
                             });
                         }
-                        files.retain(|f| !active_keys.contains(&(game_id, f.name.to_lowercase())));
+                        files.retain(|f| {
+                            !active_keys.contains(&(game_id, f.relative_name().to_lowercase()))
+                                && !active_keys.contains(&(game_id, f.name.to_lowercase()))
+                        });
                         if files.is_empty() {
                             failed += 1;
                             errors.push(format!("{title}: no matching files to download"));
@@ -1306,10 +1437,16 @@ impl ConjureApp {
                         "macos" => "mac",
                         other => other,
                     };
+                    let showing = self.selected_game == Some(details.id);
                     self.selected_files.clear();
-                    for file in &details.installers {
-                        if file.os.as_deref() == Some(prefer) {
-                            self.selected_files.insert(file.id.clone());
+                    if showing {
+                        let select_all = self.checked_games.contains(&details.id);
+                        for file in details.iter_files() {
+                            let host_build = file.os.as_deref() == Some(prefer)
+                                && matches!(file.kind, FileKind::Installer | FileKind::Patch);
+                            if select_all || host_build {
+                                self.selected_files.insert(file.id.clone());
+                            }
                         }
                     }
                     self.details = Some(details);
@@ -1727,6 +1864,7 @@ impl eframe::App for ConjureApp {
         let mut select_all = false;
         let mut clear_checks = false;
 
+        let checked_before = self.checked_games.clone();
         if self.auth.is_logged_in() && frame_tab == Tab::Library {
             egui::SidePanel::left("library_sidebar")
                 .resizable(true)
@@ -1783,7 +1921,7 @@ impl eframe::App for ConjureApp {
                 let mut placed = false;
                 let mut clicks = ChromeClicks::default();
                 ui.horizontal(|ui| {
-                    ui.heading(theme::header(theme::BRAND));
+                    theme::brand_logo(ui, theme::LOGO_CHROME_H);
                     ui.separator();
                     show_tab(ui, &mut self.tab, Tab::Library, "Library");
                     show_tab(ui, &mut self.tab, Tab::Queue, "Queue");
@@ -1829,7 +1967,7 @@ impl eframe::App for ConjureApp {
                     theme::glass_card(false, false).show(ui, |ui| {
                         ui.set_min_width(380.0);
                         ui.vertical_centered(|ui| {
-                            ui.heading(theme::header(theme::BRAND));
+                            theme::brand_logo(ui, theme::LOGO_HERO_H);
                             ui.label(theme::meta(theme::TAGLINE));
                             ui.add_space(8.0);
                             let login_enabled = !self.logging_in;
@@ -1861,6 +1999,7 @@ impl eframe::App for ConjureApp {
                     });
                 });
             });
+            self.autosave_burn_project();
             return;
         }
 
@@ -1905,6 +2044,13 @@ impl eframe::App for ConjureApp {
                 }
                 if clear_checks {
                     self.checked_games.clear();
+                }
+                if let Some(id) = self.selected_game {
+                    let was_checked = checked_before.contains(&id);
+                    let now_checked = self.checked_games.contains(&id);
+                    if was_checked != now_checked {
+                        self.set_open_game_files(now_checked);
+                    }
                 }
                 if download_selected {
                     self.queue_checked_games(false);
@@ -2012,6 +2158,12 @@ impl eframe::App for ConjureApp {
                         if let Some(idx) = actions.reburn {
                             self.reburn_recorded_disc(idx);
                         }
+                        if actions.save_project {
+                            self.export_burn_project();
+                        }
+                        if actions.load_project {
+                            self.import_burn_project();
+                        }
                     });
             }
         }
@@ -2032,6 +2184,7 @@ impl eframe::App for ConjureApp {
                 self.confirm_library_plan();
             }
         }
+        self.autosave_burn_project();
     }
 }
 

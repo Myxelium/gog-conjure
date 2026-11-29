@@ -85,7 +85,7 @@ impl DownloadQueue {
         download_root: PathBuf,
         runtime: &tokio::runtime::Handle,
     ) {
-        let dest_dir = game_folder(&download_root, &game_title);
+        let game_dir = game_folder(&download_root, &game_title);
 
         {
             let mut inner = self.inner.lock();
@@ -93,12 +93,13 @@ impl DownloadQueue {
                 let id = inner.next_id;
                 inner.next_id += 1;
                 let total = file.size;
+                let dest_dir = file.dest_dir(&game_dir);
                 let item = QueueItem {
                     id,
                     game_id,
                     game_title: game_title.clone(),
                     file,
-                    dest_dir: dest_dir.clone(),
+                    dest_dir,
                     status: JobStatus::Queued,
                     downloaded: 0,
                     total,

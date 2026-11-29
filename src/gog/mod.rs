@@ -2,6 +2,9 @@ mod models;
 
 pub use models::*;
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use anyhow::{bail, Context, Result};
 use reqwest::header::{CONTENT_LENGTH, LOCATION};
 use reqwest::redirect::Policy;
@@ -20,6 +23,8 @@ pub struct GogClient {
     /// Never follows redirects — prevents pulling multi‑GB CDN bodies into RAM.
     http_no_redirect: Client,
     auth: AuthState,
+    /// Owned product ids, including DLCs. Filled on demand and cleared when the library reloads.
+    owned_ids: Arc<Mutex<Option<HashSet<u64>>>>,
 }
 
 impl GogClient {
@@ -37,6 +42,7 @@ impl GogClient {
             http,
             http_no_redirect,
             auth,
+            owned_ids: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -62,6 +68,9 @@ impl GogClient {
     }
 
     pub async fn list_owned_games(&self) -> Result<Vec<LibraryGame>> {
+        if let Ok(mut guard) = self.owned_ids.lock() {
+            *guard = None;
+        }
         let mut page = 1u32;
         let mut games = Vec::new();
 
@@ -92,7 +101,80 @@ impl GogClient {
         let url = format!("https://embed.gog.com/account/gameDetails/{id}.json");
         let resp = self.bearer_get(&url).await?;
         let value: Value = resp.json().await?;
-        Ok(GameDetails::from_json(id, value)?)
+        let mut details = GameDetails::from_json(id, value)?;
+        match self.product_dlcs(id).await {
+            Ok(product_dlcs) => {
+                details.dlcs = merge_dlcs(std::mem::take(&mut details.dlcs), product_dlcs);
+                ensure_unique_ids(&mut details);
+            }
+            Err(err) => {
+                tracing::warn!("could not load DLCs for {id}: {err:#}");
+            }
+        }
+        Ok(details)
+    }
+
+    /// Owned DLC installers from `api.gog.com/products/{id}?expand=downloads,expanded_dlcs`.
+    ///
+    /// The embed `dlcs` array is often empty; the catalog endpoint is what actually
+    /// lists installer parts. Unowned DLC ids are dropped when the owned-id list loads.
+    async fn product_dlcs(&self, game_id: u64) -> Result<Vec<Dlc>> {
+        let url = format!("https://api.gog.com/products/{game_id}?expand=downloads,expanded_dlcs");
+        let resp = self.bearer_get(&url).await?;
+        let value: Value = resp.json().await.context("product json")?;
+        let owned = match self.owned_id_set().await {
+            Ok(ids) => Some(ids),
+            Err(err) => {
+                tracing::warn!("could not load owned product ids: {err:#}");
+                None
+            }
+        };
+        let mut dlcs = dlcs_from_product_json(&value, owned.as_ref());
+        let pending = dlc_ids_pending(&value);
+        let ids: Vec<u64> = match &owned {
+            Some(set) => pending.into_iter().filter(|id| set.contains(id)).collect(),
+            None => pending,
+        };
+        if !ids.is_empty() {
+            let products = self.fetch_products(&ids).await?;
+            let fetched = dlcs_from_product_list(&products, owned.as_ref());
+            dlcs = merge_dlcs(fetched, dlcs);
+        }
+        Ok(dlcs)
+    }
+
+    async fn owned_id_set(&self) -> Result<HashSet<u64>> {
+        if let Some(ids) = self.owned_ids.lock().ok().and_then(|guard| guard.clone()) {
+            return Ok(ids);
+        }
+        let resp = self
+            .bearer_get("https://embed.gog.com/user/data/games")
+            .await?;
+        let value: Value = resp.json().await.context("owned games json")?;
+        let ids: HashSet<u64> = parse_owned_ids(value)?.into_iter().collect();
+        if let Ok(mut guard) = self.owned_ids.lock() {
+            *guard = Some(ids.clone());
+        }
+        Ok(ids)
+    }
+
+    async fn fetch_products(&self, ids: &[u64]) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(45) {
+            let list = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let url =
+                format!("https://api.gog.com/products?ids={list}&expand=downloads,expanded_dlcs");
+            let resp = self.bearer_get(&url).await?;
+            let value: Value = resp.json().await.context("products json")?;
+            if let Some(products) = value.as_array() {
+                out.extend(products.iter().cloned());
+            }
+        }
+        Ok(out)
     }
 
     /// Wide art for the window background.

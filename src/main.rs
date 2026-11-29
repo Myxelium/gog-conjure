@@ -80,6 +80,7 @@ fn run_app() -> eframe::Result<()> {
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 600.0])
             .with_title("gog-conjure")
+            .with_app_id("gog-conjure")
             .with_icon(icon),
         ..Default::default()
     };

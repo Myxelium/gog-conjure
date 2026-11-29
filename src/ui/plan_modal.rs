@@ -381,32 +381,46 @@ fn show_preview(ui: &mut Ui, plan: &BurnPlan, total_bytes: u64) {
         });
 }
 
-/// Filter installers (and optionally extras) by OS / language.
+fn matches_os_lang(file: &DownloadFile, os: &str, language: &str) -> bool {
+    let os_all = os == FILTER_ALL;
+    let lang_all = language == FILTER_ALL;
+    let os_ok = os_all || file.os.as_deref() == Some(os);
+    let lang_ok = lang_all
+        || file
+            .language
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(language));
+    os_ok && lang_ok
+}
+
+/// Filter installers (and optionally extras and DLCs) by OS / language.
+///
+/// `Extras / DLCs` = All includes bonus files plus every DLC installer, patch,
+/// and language pack that matches the OS and language filters.
 pub fn filter_details_files(
     details: &GameDetails,
     os: &str,
     language: &str,
     extras: ExtrasFilter,
 ) -> Vec<DownloadFile> {
-    let os_all = os == FILTER_ALL;
-    let lang_all = language == FILTER_ALL;
-
     let mut files: Vec<DownloadFile> = details
         .installers
         .iter()
-        .filter(|f| {
-            let os_ok = os_all || f.os.as_deref() == Some(os);
-            let lang_ok = lang_all
-                || f.language
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case(language));
-            os_ok && lang_ok
-        })
+        .filter(|f| matches_os_lang(f, os, language))
         .cloned()
         .collect();
 
     if extras == ExtrasFilter::All {
         files.extend(details.extras.iter().cloned());
+        for dlc in &details.dlcs {
+            files.extend(
+                dlc.installers
+                    .iter()
+                    .filter(|f| matches_os_lang(f, os, language))
+                    .cloned(),
+            );
+            files.extend(dlc.extras.iter().cloned());
+        }
     }
 
     files
@@ -423,7 +437,11 @@ pub fn collect_filter_options(
     let os_filter = os_filter.filter(|o| *o != FILTER_ALL);
 
     for d in details {
-        for f in &d.installers {
+        let installers = d
+            .installers
+            .iter()
+            .chain(d.dlcs.iter().flat_map(|dlc| dlc.installers.iter()));
+        for f in installers {
             if let Some(os) = &f.os {
                 if !os.is_empty() {
                     os_set.insert(os.clone());
@@ -460,6 +478,7 @@ mod tests {
             language: Some(lang.into()),
             downlink: "https://example.test".into(),
             kind: FileKind::Installer,
+            dlc: None,
         }
     }
 
@@ -478,6 +497,7 @@ mod tests {
                 file("linux", "Deutsch"),
             ],
             extras: vec![],
+            dlcs: vec![],
         }];
         let (_os, langs) = collect_filter_options(&details, Some("windows"));
         assert_eq!(langs, vec!["Deutsch", "English", "français"]);
@@ -485,5 +505,52 @@ mod tests {
         assert_eq!(langs_linux, vec!["Deutsch", "English"]);
         let (_os, langs_all) = collect_filter_options(&details, Some(FILTER_ALL));
         assert_eq!(langs_all.len(), 3);
+    }
+
+    #[test]
+    fn extras_filter_includes_matching_dlc_files() {
+        let dlc_installer = DownloadFile {
+            id: "dlc-win".into(),
+            name: "setup_dlc.exe".into(),
+            size: 50,
+            os: Some("windows".into()),
+            language: Some("English".into()),
+            downlink: "https://example.test/dlc".into(),
+            kind: FileKind::Installer,
+            dlc: Some("Expansion".into()),
+        };
+        let dlc_extra = DownloadFile {
+            id: "dlc-extra".into(),
+            name: "artbook.pdf".into(),
+            size: 5,
+            os: None,
+            language: None,
+            downlink: "https://example.test/art".into(),
+            kind: FileKind::Extra,
+            dlc: Some("Expansion".into()),
+        };
+        let details = GameDetails {
+            id: 1,
+            title: "Base".into(),
+            image: None,
+            background: None,
+            installers: vec![file("windows", "English")],
+            extras: vec![],
+            dlcs: vec![crate::gog::Dlc {
+                id: Some(9),
+                title: "Expansion".into(),
+                installers: vec![dlc_installer],
+                extras: vec![dlc_extra],
+            }],
+        };
+
+        let all = filter_details_files(&details, "windows", FILTER_ALL, ExtrasFilter::All);
+        assert_eq!(all.len(), 3);
+        let base_only = filter_details_files(&details, "windows", FILTER_ALL, ExtrasFilter::None);
+        assert_eq!(base_only.len(), 1);
+        assert!(base_only[0].dlc.is_none());
+        let linux = filter_details_files(&details, "linux", FILTER_ALL, ExtrasFilter::All);
+        assert_eq!(linux.len(), 1);
+        assert_eq!(linux[0].kind, FileKind::Extra);
     }
 }
